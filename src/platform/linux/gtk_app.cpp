@@ -48,6 +48,26 @@ void OnActivate(GtkApplication* application, gpointer userData)
     static_cast<GtkNotepadApp*>(userData)->Activate(application);
 }
 
+// GtkTextBuffer counts Unicode scalars and uses LF for a line break. Keep
+// file loads, pastes and typing consistent, including native GTK paste paths.
+void NormalizeBufferInsert(GtkTextBuffer* buffer, GtkTextIter* at, const char* text, int length, gpointer)
+{
+    const std::string_view source(text, length < 0 ? std::strlen(text) : static_cast<std::size_t>(length));
+    if (source.find('\r') == std::string_view::npos) return;
+    std::string normalized;
+    normalized.reserve(source.size());
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\r') {
+            if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
+            normalized.push_back('\n');
+        } else {
+            normalized.push_back(source[i]);
+        }
+    }
+    g_signal_stop_emission_by_name(buffer, "insert-text");
+    gtk_text_buffer_insert(buffer, at, normalized.data(), static_cast<int>(normalized.size()));
+}
+
 void OnBufferChangedSignal(GtkTextBuffer*, gpointer userData)
 {
     static_cast<GtkNotepadApp*>(userData)->OnBufferChanged();
@@ -986,6 +1006,24 @@ GtkLargeFileView::State GtkNotepadApp::GetLargeFileState() const
     return largeFileView_ == nullptr ? GtkLargeFileView::State{} : largeFileView_->GetState();
 }
 
+bool GtkNotepadApp::ScrollLargeFile(int command, int position)
+{
+    if (!largeFileView_) return false;
+    const auto state = largeFileView_->GetState();
+    const int page = std::max(1, state.visibleRows - 1);
+    switch (command) {
+    case 0: largeFileView_->ScrollRows(-1); break;
+    case 1: largeFileView_->ScrollRows(1); break;
+    case 2: largeFileView_->ScrollRows(-page); break;
+    case 3: largeFileView_->ScrollRows(page); break;
+    case 4: case 5: largeFileView_->ScrollTo(position); break;
+    case 6: largeFileView_->ScrollTo(0); break;
+    case 7: largeFileView_->ScrollTo(state.scrollMaximum); break;
+    default: return false;
+    }
+    return true;
+}
+
 bool GtkNotepadApp::GetLargeFileTextRange(
     std::uint64_t start, std::uint64_t length, std::wstring& text, std::wstring& errorMessage) const
 {
@@ -1074,7 +1112,7 @@ void GtkNotepadApp::HandlePageSetup()
 
 void GtkNotepadApp::HandlePrint()
 {
-    if (automationMode_) {
+    if (automationMode_ || largeFileView_) {
         return;
     }
 
@@ -1143,6 +1181,11 @@ void GtkNotepadApp::HandlePaste()
 
 void GtkNotepadApp::HandleDelete()
 {
+    if (largeFileView_) {
+        std::wstring error;
+        if (!largeFileView_->Delete(false, error)) ShowError(error);
+        return;
+    }
     if (buffer_ == nullptr) {
         return;
     }
@@ -1155,17 +1198,9 @@ void GtkNotepadApp::HandleDelete()
     }
 
     gtk_text_buffer_get_iter_at_mark(buffer_, &start, gtk_text_buffer_get_insert(buffer_));
-    const std::wstring rawText = GetRawText();
-    const std::size_t bufferStart = static_cast<std::size_t>(gtk_text_iter_get_offset(&start));
-    if (bufferStart >= rawText.size()) {
-        return;
-    }
-
-    std::size_t lineBreakLength = 0;
-    const std::size_t bufferEnd = IsLineBreakAt(rawText, bufferStart, lineBreakLength)
-        ? bufferStart + lineBreakLength
-        : bufferStart + 1U;
-    gtk_text_buffer_get_iter_at_offset(buffer_, &end, static_cast<int>(ClampOffset(bufferEnd)));
+    if (gtk_text_iter_is_end(&start)) return;
+    end = start;
+    gtk_text_iter_forward_char(&end);
 
     gtk_text_buffer_begin_user_action(buffer_);
     gtk_text_buffer_delete(buffer_, &start, &end);
@@ -1466,13 +1501,23 @@ void GtkNotepadApp::ShowNormalEditor()
 {
     if (largeFileView_ != nullptr) {
         GtkWidget* largeWidget = largeFileView_->Widget();
-        largeFileView_->Close();
         if (root_ != nullptr && largeWidget != nullptr && gtk_widget_get_parent(largeWidget) == root_) {
             gtk_box_remove(GTK_BOX(root_), largeWidget);
         }
         largeFileView_.reset();
     }
-    if (editorContainer_ != nullptr) gtk_widget_set_visible(editorContainer_, TRUE);
+    SetNormalEditorVisible(true);
+}
+
+void GtkNotepadApp::SetNormalEditorVisible(bool visible)
+{
+    if (editorContainer_) gtk_widget_set_visible(editorContainer_, visible);
+    // The GTK print operation paginates the native text buffer only.
+    if (window_) {
+        if (auto* print = g_action_map_lookup_action(G_ACTION_MAP(window_), "print")) {
+            g_simple_action_set_enabled(G_SIMPLE_ACTION(print), visible);
+        }
+    }
 }
 
 bool GtkNotepadApp::OpenLargeFile(const std::wstring& path, std::wstring& errorMessage)
@@ -1480,16 +1525,14 @@ bool GtkNotepadApp::OpenLargeFile(const std::wstring& path, std::wstring& errorM
     auto view = std::make_unique<GtkLargeFileView>();
     view->SetFont(fontDescription_);
     view->SetDarkMode(darkModeEnabled_);
+    view->SetWordWrap(wordWrap_);
     if (!view->Open(path, errorMessage)) return false;
-
-    const Document::TextEncoding encoding = view->Encoding() == LargeFileEncoding::Utf16Le
-        ? Document::TextEncoding::Utf16LeBom
-        : Document::TextEncoding::Utf8NoBom;
-    document_.OpenReadOnlyLargeFile(path, encoding);
+    // Keep the current unsaved document if the candidate fails validation.
+    if (IsModified() && !view->WaitForIndex(errorMessage)) return false;
+    document_.OpenReadOnlyLargeFile(path, view->Encoding());
     if (root_ != nullptr) {
         if (largeFileView_ != nullptr) {
             GtkWidget* previousWidget = largeFileView_->Widget();
-            largeFileView_->Close();
             if (previousWidget != nullptr && gtk_widget_get_parent(previousWidget) == root_) {
                 gtk_box_remove(GTK_BOX(root_), previousWidget);
             }
@@ -1498,7 +1541,8 @@ bool GtkNotepadApp::OpenLargeFile(const std::wstring& path, std::wstring& errorM
         gtk_widget_set_hexpand(largeWidget, TRUE);
         gtk_widget_set_vexpand(largeWidget, TRUE);
         gtk_box_insert_child_after(GTK_BOX(root_), largeWidget, menuBar_);
-        if (editorContainer_ != nullptr) gtk_widget_set_visible(editorContainer_, FALSE);
+        SetNormalEditorVisible(false);
+        if (!largeFileView_) SetBufferText(L"", false);
         largeFileView_.reset();
     }
     largeFileView_ = std::move(view);
@@ -1534,14 +1578,20 @@ bool GtkNotepadApp::OpenFile(const std::wstring& path, std::wstring& errorMessag
         return OpenLargeFile(path, errorMessage);
     }
 
-    std::wstring editorText;
-    if (!document_.Load(path, editorText, errorMessage)) {
+    Document::StagedLoad staged;
+    if (!document_.PrepareLoad(path, staged, errorMessage)) {
         UpdateTitle();
         UpdateStatus();
         return false;
     }
+    if (staged.NeedsLongLineEditor()) {
+        staged = {};
+        return OpenLargeFile(path, errorMessage);
+    }
 
     ShowNormalEditor();
+    auto editorText = std::move(staged.editorText);
+    document_.CommitLoad(std::move(staged));
     SetBufferText(editorText, false);
     UpdateTitle();
     UpdateStatus();
@@ -1573,9 +1623,7 @@ bool GtkNotepadApp::SaveAs(const std::wstring& path, std::wstring& errorMessage)
         const bool saved = largeFileView_->SaveTo(path, errorMessage);
         SetBusyCursor(false);
         if (!saved) return false;
-        const Document::TextEncoding encoding = largeFileView_->Encoding() == LargeFileEncoding::Utf16Le
-            ? Document::TextEncoding::Utf16LeBom : Document::TextEncoding::Utf8NoBom;
-        document_.OpenReadOnlyLargeFile(path, encoding);
+        document_.OpenReadOnlyLargeFile(path, largeFileView_->Encoding());
         UpdateTitle();
         UpdateStatus();
         return true;
@@ -1661,9 +1709,11 @@ void GtkNotepadApp::UpdateStatus()
         statusText_ += L", Col ";
         statusText_ += classic_notepad::FormatNumberWithSeparators(static_cast<std::size_t>(state.caretColumn + 1U));
         statusText_ += L" | ";
-        statusText_ += classic_notepad::FormatNumberWithSeparators(static_cast<std::size_t>(state.characterCount));
-        statusText_ += L" characters | ";
-        statusText_ += state.indexingComplete ? L"Indexed" : L"Indexing";
+        statusText_ += FormatCharacterCount(static_cast<std::size_t>(state.displayedCharacters));
+        statusText_ += L" | ";
+        if (!state.encodingValid) statusText_ += L"Invalid encoding (read-only)";
+        else if (!state.indexingComplete) statusText_ += L"Indexing";
+        else statusText_ += FormatLineEnding(state.lineEndings.style);
         statusText_ += L" | ";
         statusText_ += classic_notepad::FormatEncoding(document_.Encoding());
         if (statusLabel_ != nullptr) {
@@ -1682,14 +1732,14 @@ void GtkNotepadApp::UpdateStatus()
         column = gtk_text_iter_get_line_offset(&cursor) + 1;
     }
 
-    const std::wstring text = GetText();
+    const auto count = buffer_ ? gtk_text_buffer_get_char_count(buffer_) : 0;
 
     statusText_ = L"Ln ";
     statusText_ += classic_notepad::FormatNumberWithSeparators(static_cast<std::size_t>(std::max(1, line)));
     statusText_ += L", Col ";
     statusText_ += classic_notepad::FormatNumberWithSeparators(static_cast<std::size_t>(std::max(1, column)));
     statusText_ += L" | ";
-    statusText_ += classic_notepad::FormatCharacterCount(classic_notepad::CountStatusCharacters(text));
+    statusText_ += classic_notepad::FormatCharacterCount(static_cast<std::size_t>(count));
     statusText_ += L" | ";
     statusText_ += classic_notepad::FormatLineEnding(document_.LineEnding());
     statusText_ += L" | ";
@@ -1728,23 +1778,17 @@ void GtkNotepadApp::InsertText(const std::wstring& text)
     ReplaceSelection(text);
 }
 
-std::wstring GtkNotepadApp::GetSelectedText() const
+bool GtkNotepadApp::GetSelectedText(std::wstring& text, std::wstring& errorMessage) const
 {
-    if (largeFileView_ != nullptr) {
-        std::wstring text;
-        std::wstring error;
-        largeFileView_->GetSelectedText(text, error);
-        return text;
+    text.clear();
+    if (largeFileView_) return largeFileView_->GetSelectedText(text, errorMessage);
+    GtkTextIter start, end;
+    if (buffer_ && gtk_text_buffer_get_selection_bounds(buffer_, &start, &end)) {
+        char* selected = gtk_text_buffer_get_text(buffer_, &start, &end, TRUE);
+        text = NormalizeLineEndingsForEditor(WideFromUtf8(selected));
+        g_free(selected);
     }
-    const AutomationSelection selection = GetSelection();
-    if (selection.end <= selection.start) {
-        return {};
-    }
-
-    const std::wstring text = GetText();
-    const std::size_t start = std::min(selection.start, text.size());
-    const std::size_t end = std::min(selection.end, text.size());
-    return start < end ? text.substr(start, end - start) : std::wstring();
+    return true;
 }
 
 void GtkNotepadApp::ReplaceSelection(const std::wstring& text)
@@ -1783,7 +1827,7 @@ std::wstring GtkNotepadApp::GetText() const
 
 std::wstring GtkNotepadApp::GetRawText() const
 {
-    if (buffer_ == nullptr) {
+    if (buffer_ == nullptr || largeFileView_) {
         return {};
     }
 
@@ -1830,6 +1874,11 @@ GtkNotepadApp::AutomationDocumentMetadata GtkNotepadApp::GetDocumentMetadata() c
     metadata.encoding = classic_notepad::FormatEncoding(document_.Encoding());
     metadata.lineEnding = classic_notepad::FormatLineEnding(document_.LineEnding());
     metadata.saveLineEnding = classic_notepad::FormatLineEnding(document_.SaveLineEnding());
+    if (largeFileView_) {
+        const auto state = largeFileView_->GetState();
+        metadata.lineEnding = FormatLineEnding(state.lineEndings.style);
+        metadata.saveLineEnding = FormatLineEnding(state.lineEndings.dominantStyle);
+    }
     return metadata;
 }
 
@@ -1922,29 +1971,26 @@ void GtkNotepadApp::Undo()
     UpdateStatus();
 }
 
-void GtkNotepadApp::Copy()
+bool GtkNotepadApp::Copy()
 {
-    GtkWidget* clipboardWidget = largeFileView_ != nullptr ? largeFileView_->DrawingArea() : textView_;
-    if (clipboardWidget == nullptr) {
-        return;
+    GtkWidget* widget = largeFileView_ ? largeFileView_->DrawingArea() : textView_;
+    if (!widget) return false;
+    std::wstring text, error;
+    if (!GetSelectedText(text, error)) {
+        ShowError(error);
+        return false;
     }
-
-    const std::wstring selectedText = GetSelectedText();
-    if (selectedText.empty()) {
-        return;
-    }
-
-    const std::string utf8Text = Utf8FromWide(selectedText);
-    GdkClipboard* clipboard = gtk_widget_get_clipboard(clipboardWidget);
-    if (clipboard != nullptr) {
-        gdk_clipboard_set_text(clipboard, utf8Text.c_str());
-    }
+    if (text.empty()) return false;
+    GdkClipboard* clipboard = gtk_widget_get_clipboard(widget);
+    if (!clipboard) return false;
+    const auto utf8 = Utf8FromWide(text);
+    gdk_clipboard_set_text(clipboard, utf8.c_str());
+    return true;
 }
 
 void GtkNotepadApp::Cut()
 {
-    Copy();
-    DeleteSelection();
+    if (Copy()) DeleteSelection();
 }
 
 void GtkNotepadApp::Paste()
@@ -2078,11 +2124,12 @@ bool GtkNotepadApp::Replace(
     findSearchDown_ = searchDown;
 
     if (largeFileView_ != nullptr) {
-        std::wstring selected;
         std::wstring error;
-        if (!largeFileView_->GetSelectedText(selected, error)) return false;
-        if (selected != text && !largeFileView_->Find(text, matchCase, wholeWord, searchDown, error)) return false;
-        return largeFileView_->ReplaceSelection(replacement, error);
+        const bool matches = largeFileView_->SelectionMatches(text, matchCase, wholeWord, error);
+        if (error.empty() && (matches || largeFileView_->Find(text, matchCase, wholeWord, searchDown, error)) &&
+            largeFileView_->ReplaceSelection(replacement, error)) return true;
+        if (!error.empty()) ShowError(error);
+        return false;
     }
 
     const std::wstring currentText = GetText();
@@ -2193,6 +2240,7 @@ void GtkNotepadApp::InsertTimeDate()
 void GtkNotepadApp::SetWordWrap(bool enabled)
 {
     wordWrap_ = enabled;
+    if (largeFileView_) largeFileView_->SetWordWrap(enabled);
     if (textView_ != nullptr) {
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(textView_), enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
     }
@@ -2288,6 +2336,10 @@ GtkNotepadApp::AutomationPageMargins GtkNotepadApp::GetPageMargins() const
 
 bool GtkNotepadApp::PrintToTestSink(const std::wstring& path, std::wstring& errorMessage) const
 {
+    if (largeFileView_) {
+        errorMessage = L"Printing is unavailable for mapped documents.";
+        return false;
+    }
     const std::wstring sinkText = BuildPrintSinkText(L"linux", fontDescription_, pageMargins_, GetText());
     return WriteUtf8TextFile(path, sinkText, errorMessage);
 }
@@ -3121,6 +3173,7 @@ void GtkNotepadApp::BuildWindow(GtkApplication* application)
     buffer_ = gtk_text_view_get_buffer(GTK_TEXT_VIEW(textView_));
     gtk_text_buffer_set_enable_undo(buffer_, TRUE);
     gtk_text_buffer_set_max_undo_levels(buffer_, 100);
+    g_signal_connect(buffer_, "insert-text", G_CALLBACK(NormalizeBufferInsert), nullptr);
     g_signal_connect(buffer_, "changed", G_CALLBACK(OnBufferChangedSignal), this);
     g_signal_connect(buffer_, "notify::cursor-position", G_CALLBACK(OnCursorMovedSignal), this);
 #if CLASSIC_NOTEPAD_HAS_LIBSPELLING

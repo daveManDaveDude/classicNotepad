@@ -14,6 +14,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <windowsx.h>
 
 namespace {
@@ -136,7 +137,7 @@ struct TextLayout {
     std::vector<std::uint8_t> scalarBoundary;
 };
 
-TextLayout LayoutText(HDC dc, const std::wstring& text, std::uint64_t startingColumn = 0U)
+TextLayout LayoutText(HDC dc, std::wstring_view text, std::uint64_t startingColumn = 0U)
 {
     constexpr std::size_t tabColumns = 8U;
     TextLayout result;
@@ -159,9 +160,27 @@ TextLayout LayoutText(HDC dc, const std::wstring& text, std::uint64_t startingCo
     result.displayBoundary[text.size()] = result.displayText.size();
     if (result.displayText.empty()) return result;
     std::vector<int> displayExtents(result.displayText.size());
-    SIZE extent{};
-    GetTextExtentExPointW(dc, result.displayText.data(), static_cast<int>(result.displayText.size()),
-        (std::numeric_limits<int>::max)(), nullptr, displayExtents.data(), &extent);
+    // A tab-heavy window can expand well past a single GDI text run.
+    // Keep every measurement scalar-safe and retain cumulative positions.
+    for (std::size_t start = 0; start < result.displayText.size();) {
+        auto end = std::min(start + 4096U, result.displayText.size());
+        if (end < result.displayText.size() && IsLowSurrogateUnit(result.displayText[end])) --end;
+        SIZE extent{};
+        const bool measured = GetTextExtentExPointW(dc, result.displayText.data() + start,
+            static_cast<int>(end - start), (std::numeric_limits<int>::max)(),
+            nullptr, displayExtents.data() + start, &extent) != FALSE;
+        const int base = start == 0 ? 0 : displayExtents[start - 1];
+        if (!measured) {
+            TEXTMETRICW metrics{};
+            GetTextMetricsW(dc, &metrics);
+            const int advance = std::max(1L, metrics.tmAveCharWidth);
+            for (auto i = start; i < end; ++i) displayExtents[i] = static_cast<int>(i - start + 1) * advance;
+        }
+        if (base != 0) {
+            for (auto i = start; i < end; ++i) displayExtents[i] += base;
+        }
+        start = end;
+    }
     for (std::size_t index = 1; index < result.xBoundary.size(); ++index) {
         const std::size_t display = result.displayBoundary[index];
         result.xBoundary[index] = display == 0U ? 0 : displayExtents[display - 1U];
@@ -615,7 +634,8 @@ bool LargeFileView::Create(
         darkMode_ ? 0 : WS_EX_CLIENTEDGE,
         kLargeFileViewClass,
         nullptr,
-        WS_CHILD | (initiallyVisible ? WS_VISIBLE : 0) | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
+        WS_CHILD | (initiallyVisible ? WS_VISIBLE : 0) | WS_TABSTOP |
+            (darkMode_ ? 0 : WS_VSCROLL | WS_HSCROLL),
         0, 0, 0, 0,
         parent_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(controlId)),
@@ -665,7 +685,7 @@ bool LargeFileView::WaitForCompleteIndex(std::wstring& errorMessage)
     }
 
     if (!encodingValid_.load()) {
-        errorMessage = L"The large file contains malformed Unicode, an embedded NUL, or unsupported text encoding.";
+        errorMessage = L"The file could not be indexed. Check for malformed Unicode, an embedded NUL, unsupported text encoding or insufficient memory.";
         return false;
     }
     if (!sourceReady_.load() || !indexingComplete_.load() || indexedBytes_.load() != fileSize_) {
@@ -677,33 +697,21 @@ bool LargeFileView::WaitForCompleteIndex(std::wstring& errorMessage)
 
 HWND LargeFileView::Window() const { return window_; }
 
-void LargeFileView::SetBounds(const RECT& bounds)
-{
-    if (window_ != nullptr) {
-        InvalidateViewportCache();
-        MoveWindow(window_, bounds.left, bounds.top, std::max(0L, bounds.right - bounds.left),
-            std::max(0L, bounds.bottom - bounds.top), TRUE);
-        UpdateWindow(window_);
-    }
-}
-
-bool LargeFileView::SetViewportSizeForTesting(int width, int height)
-{
-    if (window_ == nullptr || width <= 0 || height <= 0) return false;
-    RECT adjusted{0, 0, width, height};
-    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window_, GWL_STYLE));
-    const DWORD extendedStyle = static_cast<DWORD>(GetWindowLongPtrW(window_, GWL_EXSTYLE));
-    if (!AdjustWindowRectEx(&adjusted, style, FALSE, extendedStyle)) return false;
-    return SetWindowPos(window_, nullptr, 0, 0, adjusted.right - adjusted.left, adjusted.bottom - adjusted.top,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
-}
-
 void LargeFileView::SetTheme(HFONT font, bool darkMode)
 {
+    const bool keepCaret = wordWrap_ && wrapped_.Visible(caretPosition_);
+    if (wordWrap_ && topWrapPosition_ && wrapped_.AtBottom()) topWrapPosition_ = wrapped_.ScrollOffset();
+    wrapped_.Reset();
+    DestroyTextCaret();
     font_ = font;
+    const bool themeChanged = darkMode_ != darkMode;
     darkMode_ = darkMode;
     InvalidateViewportCache();
     if (window_ != nullptr) {
+        if (themeChanged) {
+            ShowScrollBar(window_, SB_VERT, !darkMode_);
+            ShowScrollBar(window_, SB_HORZ, !darkMode_ && !wordWrap_);
+        }
         SendMessageW(window_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
         const LONG_PTR style = GetWindowLongPtrW(window_, GWL_EXSTYLE);
         const LONG_PTR wanted = darkMode_ ? (style & ~static_cast<LONG_PTR>(WS_EX_CLIENTEDGE))
@@ -714,6 +722,8 @@ void LargeFileView::SetTheme(HFONT font, bool darkMode)
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         }
         RefreshScrollBars();
+        if (keepCaret) EnsureCaretVisible();
+        UpdateCaret();
         InvalidateRect(window_, nullptr, TRUE);
         NotifyStateChanged();
     }
@@ -722,14 +732,19 @@ void LargeFileView::SetTheme(HFONT font, bool darkMode)
 void LargeFileView::SetWordWrap(bool enabled)
 {
     if (wordWrap_ == enabled) return;
+    const auto reading = viewportRows_.empty() ? topWrapPosition_ : viewportRows_.front().logicalAnchor;
+    const auto reveal = CaretInViewport() ? caretPosition_ : reading;
     wordWrap_ = enabled;
     horizontalOffset_ = 0;
-    topWrapOffset_ = 0;
+    topWrapPosition_ = enabled ? reading : 0;
+    wrapped_.Reset();
+    preferredXValid_ = trailingCaret_ = false;
+    wheelRemainder_ = horizontalWheelRemainder_ = 0;
     InvalidateViewportCache();
     if (window_ != nullptr) {
-        ShowScrollBar(window_, SB_HORZ, enabled ? FALSE : TRUE);
+        if (!darkMode_) ShowScrollBar(window_, SB_HORZ, !enabled);
         RefreshScrollBars();
-        EnsureCaretVisible();
+        EnsurePositionVisible(reveal);
         InvalidateRect(window_, nullptr, FALSE);
         UpdateCaret();
         NotifyStateChanged();
@@ -778,7 +793,7 @@ bool LargeFileView::GetVisibleTextWindows(
         if (!row.available || row.text.empty()) continue;
 
         const bool hasLeftNeighbor = row.segmentStart > row.start;
-        const bool hasRightNeighbor = row.segmentEnd < row.contentEnd;
+        const bool hasRightNeighbor = row.continues;
         const std::size_t neighborUnits = static_cast<std::size_t>(hasLeftNeighbor) +
             static_cast<std::size_t>(hasRightNeighbor);
         if (row.text.size() > remainingUnits || neighborUnits > remainingUnits - row.text.size()) {
@@ -903,6 +918,7 @@ void LargeFileView::Focus(int allocationFailureForTesting)
         if (presentationAllocationFailureForTesting_ == 1 || presentationAllocationFailureForTesting_ == 2) {
             SendMessageW(window_, WM_SETFOCUS, 0, 0);
         } else if (presentationAllocationFailureForTesting_ >= 3) {
+            InvalidateViewportCache();
             SendMessageW(window_, WM_PAINT, 0, 0);
         }
     }
@@ -1046,18 +1062,12 @@ bool LargeFileView::OpenMapping(
     appendedByte_ = dataOffset_;
     appendedCharacter_ = 0;
     appendedLineBreaks_ = 0;
-    {
-        std::lock_guard<std::mutex> lock(lineMutex_);
-        lineOffsets_.clear();
-        lineOffsets_.push_back(dataOffset_);
-        lineCharacterOffsets_.clear();
-        lineCharacterOffsets_.push_back(0);
-    }
     return true;
 }
 
 void LargeFileView::CloseMapping()
 {
+    wrapped_.Reset();
     InvalidateViewportCache();
     sourceReader_ = {};
     if (mapping_ != nullptr) {
@@ -1082,7 +1092,11 @@ void LargeFileView::StartIndexing()
     maximumLineColumns_.store(0);
     horizontalOffset_ = 0;
     horizontalMaximumOffset_ = 0;
-    indexThread_ = std::thread(&LargeFileView::IndexWorker, this);
+    try {
+        indexThread_ = std::thread(&LargeFileView::IndexWorker, this);
+    } catch (const std::system_error&) {
+        IndexWorker();
+    }
 }
 
 void LargeFileView::StopIndexing()
@@ -1116,17 +1130,14 @@ bool LargeFileView::CopyBytes(std::uint64_t offset, std::size_t length, std::vec
     if (view == nullptr) {
         return false;
     }
+    const auto unmap = OnScopeExit([&] { UnmapViewOfFile(view); });
     bytes.assign(view + static_cast<SIZE_T>(delta64), view + static_cast<SIZE_T>(delta64) + length);
-    UnmapViewOfFile(view);
     return true;
 }
 
-void LargeFileView::IndexWorker()
+void LargeFileView::IndexWorker() try
 {
-    classic_notepad::LargeFileLineScanner scanner(encoding_, dataOffset_);
     classic_notepad::LargeFilePieceBuilder pieceBuilder(encoding_, dataOffset_);
-    std::vector<std::uint64_t> batch;
-    std::vector<std::uint64_t> batchCharacterOffsets;
     std::uint64_t offset = dataOffset_;
     while (!cancel_.load() && offset < fileSize_) {
         const std::uint64_t chunk64 = MinFileSize(fileSize_, offset, kIndexChunkBytes);
@@ -1150,33 +1161,18 @@ void LargeFileView::IndexWorker()
             break;
         }
         std::vector<classic_notepad::LargeFilePieceSummary> completedPieces;
-        const bool consumed = scanner.Consume(
-            view + static_cast<SIZE_T>(delta64),
-            static_cast<std::size_t>(chunk64),
-            offset,
-            batch,
-            &batchCharacterOffsets);
+        const auto unmap = OnScopeExit([&] { UnmapViewOfFile(view); });
         const bool piecesConsumed = pieceBuilder.Consume(
             view + static_cast<SIZE_T>(delta64),
             static_cast<std::size_t>(chunk64),
             offset,
             completedPieces);
-        UnmapViewOfFile(view);
-        if (!consumed || !piecesConsumed) {
+        if (!piecesConsumed) {
             encodingValid_.store(false);
             break;
         }
-        maximumLineColumns_.store(scanner.MaximumLineColumns());
         offset = SaturatingAdd(offset, chunk64);
         indexedBytes_.store(offset);
-        if (!batch.empty()) {
-            std::lock_guard<std::mutex> lock(lineMutex_);
-            lineOffsets_.insert(lineOffsets_.end(), batch.begin(), batch.end());
-            lineCharacterOffsets_.insert(
-                lineCharacterOffsets_.end(), batchCharacterOffsets.begin(), batchCharacterOffsets.end());
-            batch.clear();
-            batchCharacterOffsets.clear();
-        }
         if (!completedPieces.empty()) {
             std::wstring appendError;
             if (!AppendIndexedDocument(completedPieces, appendError)) {
@@ -1187,109 +1183,48 @@ void LargeFileView::IndexWorker()
         NotifyStateChanged();
     }
 
-    const bool scannerFinished = !cancel_.load() && encodingValid_.load() &&
-        offset == fileSize_ && scanner.NextOffset() == fileSize_ &&
-        scanner.Finish(batch, &batchCharacterOffsets);
-    if (scannerFinished && !cancel_.load()) {
-        std::vector<classic_notepad::LargeFilePieceSummary> finalPieces;
-        std::wstring appendError;
-        if (!pieceBuilder.Finish(finalPieces) || !AppendIndexedDocument(finalPieces, appendError)) {
-            sourceReady_.store(false);
-            indexingComplete_.store(false);
-            encodingValid_.store(false);
-            fullIndexMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-            NotifyStateChanged();
-            return;
+    if (cancel_.load()) return;
+    std::vector<classic_notepad::LargeFilePieceSummary> finalPieces;
+    std::wstring error;
+    bool complete = encodingValid_.load() && offset == fileSize_ && pieceBuilder.NextOffset() == fileSize_ &&
+        pieceBuilder.Finish(finalPieces) && AppendIndexedDocument(finalPieces, error);
+    if (complete && !cancel_.load()) {
+        const auto breaks = pieceBuilder.CrlfCount() + pieceBuilder.LfCount() + pieceBuilder.CrCount();
+        std::lock_guard<std::mutex> lock(documentMutex_);
+        complete = document_ && appendedByte_ == fileSize_ && appendedCharacter_ == pieceBuilder.CharacterCount() &&
+            appendedLineBreaks_ == breaks && indexedBytes_.load() == fileSize_;
+        if (complete) {
+            crlfCount_.store(pieceBuilder.CrlfCount());
+            lfCount_.store(pieceBuilder.LfCount());
+            crCount_.store(pieceBuilder.CrCount());
+            characterCount_.store(pieceBuilder.CharacterCount());
         }
-        if (!batch.empty()) {
-            std::lock_guard<std::mutex> lock(lineMutex_);
-            lineOffsets_.insert(lineOffsets_.end(), batch.begin(), batch.end());
-            lineCharacterOffsets_.insert(
-                lineCharacterOffsets_.end(), batchCharacterOffsets.begin(), batchCharacterOffsets.end());
-        }
-        if (firstUsableMilliseconds_.load() == 0U) {
-            firstUsableMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-        }
-        indexedBytes_.store(fileSize_);
-        crlfCount_.store(scanner.CrlfCount());
-        lfCount_.store(scanner.LfCount());
-        crCount_.store(scanner.CrCount());
-        characterCount_.store(scanner.CharacterCount());
-        maximumLineColumns_.store(scanner.MaximumLineColumns());
-        const std::uint64_t breaks = scanner.CrlfCount() + scanner.LfCount() + scanner.CrCount();
-        bool modelCoversSource = false;
-        if (!cancel_.load()) {
-            std::lock_guard<std::mutex> lock(documentMutex_);
-            modelCoversSource = document_ != nullptr && appendedByte_ == fileSize_ &&
-                appendedCharacter_ == scanner.CharacterCount() && appendedLineBreaks_ == breaks &&
-                indexedBytes_.load() == fileSize_;
-            if (modelCoversSource && encodingValid_.load() && !cancel_.load()) {
-                maximumLineColumns_.store(document_->MaximumLineColumns());
-                sourceReady_.store(true);
-                indexingComplete_.store(true);
-            }
-        }
-        if (modelCoversSource && encodingValid_.load() && !cancel_.load()) {
-            if (firstUsableMilliseconds_.load() == 0U) firstUsableMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-            fullIndexMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-            NotifyStateChanged();
-        } else {
-            sourceReady_.store(false);
-            indexingComplete_.store(false);
-            if (!cancel_.load() || !modelCoversSource) encodingValid_.store(false);
-            fullIndexMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-            NotifyStateChanged();
-        }
-    } else if (!cancel_.load()) {
-        sourceReady_.store(false);
-        indexingComplete_.store(false);
-        encodingValid_.store(false);
-        fullIndexMilliseconds_.store(ElapsedMilliseconds(startedTick_));
-        NotifyStateChanged();
     }
+    if (cancel_.load()) return;
+    fullIndexMilliseconds_.store(ElapsedMilliseconds(startedTick_));
+    encodingValid_.store(complete);
+    sourceReady_.store(complete);
+    indexingComplete_.store(complete);
+    NotifyStateChanged();
+} catch (...) {
+    // Never publish an incomplete index or let an allocation failure on
+    // the worker terminate the process with the previous note still open.
+    encodingValid_.store(false);
+    sourceReady_.store(false);
+    indexingComplete_.store(false);
+    NotifyStateChanged();
 }
 
 bool LargeFileView::AppendIndexedDocument(
     const std::vector<classic_notepad::LargeFilePieceSummary>& pieces,
     std::wstring& errorMessage)
 {
-    std::vector<classic_notepad::LargeDocumentOriginalPiece> descriptors;
-    descriptors.reserve(pieces.size());
-    std::uint64_t nextByte = appendedByte_;
-    std::uint64_t nextCharacter = appendedCharacter_;
-    for (const classic_notepad::LargeFilePieceSummary& piece : pieces) {
-        if (piece.byteOffset != nextByte || piece.characterOffset != nextCharacter ||
-            piece.byteLength == 0U || piece.characterLength == 0U ||
-            piece.byteLength > classic_notepad::kLargeFileOriginalPieceMaximumBytes ||
-            piece.characterLength > classic_notepad::kLargeFileOriginalPieceMaximumCharacters ||
-            piece.byteOffset > fileSize_ || piece.byteLength > fileSize_ - piece.byteOffset ||
-            piece.characterLength > (std::numeric_limits<std::uint64_t>::max)() - nextCharacter) {
-            errorMessage = L"The bounded large-file piece index is not contiguous or has invalid totals.";
-            return false;
-        }
-        descriptors.push_back({piece.byteOffset, piece.byteLength, piece.characterLength,
-            piece.logicalLineBreaks, piece.firstCharacter, piece.lastCharacter, true,
-            piece.widthSummary, piece.widthSummaryKnown, piece.displayedCharacterCount, true});
-        nextByte += piece.byteLength;
-        nextCharacter += piece.characterLength;
-    }
     std::lock_guard<std::mutex> lock(documentMutex_);
-    if (document_ == nullptr) {
-        auto model = std::make_unique<classic_notepad::LargeDocument>(
-            encoding_, sourceReader_);
-        if (!model->Initialize(descriptors, errorMessage)) return false;
-        document_ = std::move(model);
-    } else if (!descriptors.empty() && !document_->AppendOriginalPieces(descriptors, errorMessage)) {
-        return false;
-    }
-    if (nextByte > fileSize_) {
-        errorMessage = L"The bounded large-file piece index extends beyond the source file.";
-        return false;
-    }
-    appendedByte_ = nextByte;
-    appendedCharacter_ = nextCharacter;
+    if (!document_) document_ = std::make_unique<classic_notepad::LargeDocument>(encoding_, sourceReader_);
+    if (!document_->AppendIndexedPieces(pieces, fileSize_, appendedByte_, appendedCharacter_, errorMessage)) return false;
     appendedLineBreaks_ = document_->LineCount() - 1U;
-    if (firstUsableMilliseconds_.load() == 0U) firstUsableMilliseconds_.store(ElapsedMilliseconds(startedTick_));
+    maximumLineColumns_.store(document_->MaximumLineColumns());
+    if (!firstUsableMilliseconds_.load()) firstUsableMilliseconds_.store(ElapsedMilliseconds(startedTick_));
     return true;
 }
 
@@ -1457,6 +1392,8 @@ bool LargeFileView::EnsureCompleteDocument(std::wstring& errorMessage) const
 
 void LargeFileView::MarkModified(bool invalidateAll)
 {
+    trailingCaret_ = false;
+    preferredXValid_ = false;
     spellingBatch_ = {};
     // Typing can produce many WM_CHAR messages in one input burst.  Defer the
     // title/status update to a single one-shot notification so those messages
@@ -1516,7 +1453,7 @@ void LargeFileView::InvalidateViewportCache()
 bool LargeFileView::ViewportCacheMatches(std::uint64_t generation, const RECT& client) const
 {
     return viewportCacheValid_ && viewportCacheTopLine_ == topLine_ &&
-        viewportCacheGeneration_ == generation && viewportCacheTopWrapOffset_ == topWrapOffset_ &&
+        viewportCacheGeneration_ == generation && viewportCacheTopWrapPosition_ == topWrapPosition_ &&
         viewportCacheHorizontalOffset_ == horizontalOffset_ &&
         viewportCacheHorizontalMaximumOffset_ == horizontalMaximumOffset_ &&
         viewportCacheWidth_ == client.right - client.left &&
@@ -1524,7 +1461,7 @@ bool LargeFileView::ViewportCacheMatches(std::uint64_t generation, const RECT& c
         viewportCacheFont_ == font_ && viewportCacheWordWrap_ == wordWrap_;
 }
 
-void LargeFileView::RebuildViewportCache(std::uint64_t rowCount)
+void LargeFileView::RebuildViewportCache(std::uint64_t rowCount, int moveRows)
 {
     RECT client{};
     if (window_ != nullptr) GetClientRect(window_, &client);
@@ -1537,7 +1474,7 @@ void LargeFileView::RebuildViewportCache(std::uint64_t rowCount)
         }
         generation = document_->Generation();
     }
-    if (ViewportCacheMatches(generation, client)) {
+    if (moveRows == 0 && ViewportCacheMatches(generation, client)) {
         ++viewportCacheHits_;
         return;
     }
@@ -1571,25 +1508,70 @@ void LargeFileView::RebuildViewportCache(std::uint64_t rowCount)
             return;
         }
         generation = document_->Generation();
-        std::uint64_t logicalLine = topLine_;
-        while (rows.size() < static_cast<std::size_t>(rowCount) && logicalLine < document_->LineCount()) {
-            std::uint64_t start = 0;
-            std::uint64_t contentEnd = 0;
-            std::uint64_t nextLineStart = 0;
+        const auto layoutRow = [&](CachedViewportRow& row, std::uint64_t column) {
+            row.available = true;
+            if (dc == nullptr) return;
+            InjectPresentationAllocationFailureForTesting(true);
+            TextLayout layout = LayoutText(dc, row.text, column);
+            viewportLastBuildMeasuredCharacters_ += row.text.size();
+            row.displayText = std::move(layout.displayText);
+            row.displayBoundary = std::move(layout.displayBoundary);
+            row.xBoundary = std::move(layout.xBoundary);
+            row.scalarBoundary = std::move(layout.scalarBoundary);
+        };
+        if (wordWrap_) {
+            const auto measure = [&](std::wstring_view text) {
+                if (dc == nullptr) return std::min(text.size(), static_cast<std::size_t>(wrapWidth / averageCharacterWidth));
+                const TextLayout layout = LayoutText(dc, text);
+                const auto beyond = std::upper_bound(layout.xBoundary.begin(), layout.xBoundary.end(), wrapWidth);
+                return static_cast<std::size_t>(beyond - layout.xBoundary.begin() - 1);
+            };
             std::wstring error;
-            if (!document_->LineRange(logicalLine, start, contentEnd, nextLineStart, error)) break;
-            if (!wordWrap_) {
+            if (!wrapped_.Layout(*document_, topWrapPosition_, moveRows, wrapWidth,
+                    wrapWidth / averageCharacterWidth, static_cast<int>(VisibleLineCount()), measure, error)) {
+                InvalidateViewportCache();
+                return;
+            }
+            viewportLastBuildDecodedCharacters_ = wrapped_.DecodedUnits();
+            viewportLastBuildMeasuredCharacters_ = wrapped_.MeasuredUnits();
+            topWrapPosition_ = wrapped_[0].start;
+            topLine_ = wrapped_[0].line;
+            for (std::size_t i = 0; i < wrapped_.Size(); ++i) {
+                const auto& visual = wrapped_[i];
+                CachedViewportRow row;
+                row.line = visual.line;
+                row.start = visual.lineStart;
+                row.segmentStart = row.logicalAnchor = visual.start;
+                row.segmentEnd = visual.End();
+                row.continues = visual.continues;
+                row.text = visual.text;
+                layoutRow(row, 0);
+                rows.push_back(std::move(row));
+            }
+            viewportLastLogicalAnchor_ = viewportLastSegmentStart_ = rows.front().segmentStart;
+            viewportLastSegmentEnd_ = rows.front().segmentEnd;
+        } else {
+            // The anchor moves from the left to the right of the window as
+            // the thumb moves. Include enough text on its left even on a
+            // wide display with a narrow font. Work stays bounded by width.
+            const int anchorViewportX = HorizontalAnchorViewportX(
+                clientWidth, horizontalOffset_, horizontalMaximumOffset_);
+            const auto span = std::min<std::uint64_t>(kRenderedLineByteLimit,
+                static_cast<std::uint64_t>(clientWidth) + 2 * kViewportContextCharacters);
+            const auto leftContext = std::min(span, anchorViewportX + kViewportContextCharacters);
+            for (std::uint64_t logicalLine = topLine_;
+                    rows.size() < rowCount && logicalLine < document_->LineCount(); ++logicalLine) {
+                std::uint64_t start = 0;
+                std::uint64_t contentEnd = 0;
+                std::uint64_t nextLineStart = 0;
+                std::wstring error;
+                if (!document_->LineRange(logicalLine, start, contentEnd, nextLineStart, error)) break;
                 const std::uint64_t lineLength = contentEnd - start;
                 const std::uint64_t anchorColumn = LogicalColumnAtHorizontalOffset(
                     lineLength, horizontalOffset_, horizontalMaximumOffset_);
-                const std::uint64_t segmentColumn = anchorColumn > kViewportContextCharacters
-                    ? anchorColumn - kViewportContextCharacters : 0U;
+                const std::uint64_t segmentColumn = anchorColumn > leftContext ? anchorColumn - leftContext : 0;
                 std::uint64_t viewportStart = start + segmentColumn;
-                const std::uint64_t requested = std::min<std::uint64_t>(
-                    lineLength - segmentColumn,
-                    std::min<std::uint64_t>(kRenderedLineByteLimit,
-                        static_cast<std::uint64_t>(clientWidth) +
-                            2U * kViewportContextCharacters + 32U));
+                const auto requested = std::min(lineLength - segmentColumn, span);
                 std::wstring text;
                 if (!ReadScalarSafeViewportRange(*document_, viewportStart, requested, text, error)) break;
                 viewportLastBuildDecodedCharacters_ = SaturatingAdd(
@@ -1597,32 +1579,18 @@ void LargeFileView::RebuildViewportCache(std::uint64_t rowCount)
                 CachedViewportRow row;
                 row.line = logicalLine;
                 row.start = start;
-                row.contentEnd = contentEnd;
-                row.nextLineStart = nextLineStart;
                 row.segmentStart = viewportStart;
                 row.segmentEnd = viewportStart + static_cast<std::uint64_t>(text.size());
+                row.continues = row.segmentEnd < contentEnd;
                 row.logicalAnchor = start + anchorColumn;
-                const std::uint64_t segmentColumnActual = viewportStart - start;
                 row.text = std::move(text);
-                row.available = true;
-                if (dc != nullptr) {
-                    InjectPresentationAllocationFailureForTesting(true);
-                    TextLayout layout = LayoutText(dc, row.text, segmentColumnActual);
-                    viewportLastBuildMeasuredCharacters_ = SaturatingAdd(
-                        viewportLastBuildMeasuredCharacters_, static_cast<std::uint64_t>(row.text.size()));
-                    row.displayText = std::move(layout.displayText);
-                    row.displayBoundary = std::move(layout.displayBoundary);
-                    row.xBoundary = std::move(layout.xBoundary);
-                    row.scalarBoundary = std::move(layout.scalarBoundary);
-                }
+                layoutRow(row, viewportStart - start);
                 std::size_t anchorBoundary = static_cast<std::size_t>(std::min<std::uint64_t>(
                     row.logicalAnchor - row.segmentStart, static_cast<std::uint64_t>(row.text.size())));
                 if (row.scalarBoundary.size() == row.text.size() + 1U) {
                     while (anchorBoundary > 0U && row.scalarBoundary[anchorBoundary] == 0U) --anchorBoundary;
                 }
                 row.logicalAnchor = row.segmentStart + static_cast<std::uint64_t>(anchorBoundary);
-                const int anchorViewportX = HorizontalAnchorViewportX(
-                    clientWidth, horizontalOffset_, horizontalMaximumOffset_);
                 const int localAnchorX = row.xBoundary.size() == row.text.size() + 1U
                     ? row.xBoundary[anchorBoundary]
                     : ClampToInt(static_cast<std::int64_t>(std::min<std::uint64_t>(
@@ -1636,97 +1604,14 @@ void LargeFileView::RebuildViewportCache(std::uint64_t rowCount)
                     viewportLastSegmentEnd_ = row.segmentEnd;
                 }
                 rows.push_back(std::move(row));
-                ++logicalLine;
-                continue;
             }
-
-            const std::uint64_t initialOffset = logicalLine == topLine_
-                ? std::min(topWrapOffset_, contentEnd - start) : 0U;
-            std::uint64_t viewportStart = start + initialOffset;
-            std::wstring text;
-            const bool available = ReadScalarSafeViewportRange(*document_, viewportStart,
-                std::min<std::uint64_t>(contentEnd - start - initialOffset, kRenderedLineByteLimit), text, error);
-            if (!available) break;
-            viewportLastBuildDecodedCharacters_ = SaturatingAdd(
-                viewportLastBuildDecodedCharacters_, static_cast<std::uint64_t>(text.size()));
-
-            std::size_t offset = 0;
-            bool emitted = false;
-            do {
-                std::size_t end = text.size();
-                if (offset < text.size() && dc != nullptr) {
-                    const std::wstring remaining(text.data() + offset, text.size() - offset);
-                    const TextLayout layout = LayoutText(
-                        dc, remaining, initialOffset + static_cast<std::uint64_t>(offset));
-                    viewportLastBuildMeasuredCharacters_ = SaturatingAdd(
-                        viewportLastBuildMeasuredCharacters_, static_cast<std::uint64_t>(remaining.size()));
-                    const auto beyond = std::upper_bound(layout.xBoundary.begin(), layout.xBoundary.end(), wrapWidth);
-                    const std::size_t fit = std::max<std::size_t>(1U,
-                        beyond == layout.xBoundary.begin() ? 0U :
-                        static_cast<std::size_t>(beyond - layout.xBoundary.begin() - 1));
-                    end = offset + std::min(fit, remaining.size());
-                    if (end < text.size()) {
-                        std::size_t wordBreak = end;
-                        while (wordBreak > offset && !std::iswspace(text[wordBreak - 1U])) --wordBreak;
-                        if (wordBreak > offset) end = wordBreak;
-                    }
-                    if (end < text.size() && end > offset && IsHighSurrogateUnit(text[end - 1U]) &&
-                        IsLowSurrogateUnit(text[end])) --end;
-                    if (end == offset) {
-                        end = std::min(text.size(), offset + 1U);
-                        if (end < text.size() && IsHighSurrogateUnit(text[offset]) &&
-                            IsLowSurrogateUnit(text[end])) ++end;
-                    }
-                }
-                CachedViewportRow row;
-                row.line = logicalLine;
-                row.start = start;
-                row.contentEnd = contentEnd;
-                row.nextLineStart = nextLineStart;
-                row.segmentStart = viewportStart + static_cast<std::uint64_t>(offset);
-                row.segmentEnd = viewportStart + static_cast<std::uint64_t>(end);
-                row.logicalAnchor = row.segmentStart;
-                row.text.assign(text.data() + offset, end - offset);
-                row.available = true;
-                row.drawOriginX = 4;
-                if (dc != nullptr) {
-                    InjectPresentationAllocationFailureForTesting(true);
-                    TextLayout layout = LayoutText(dc, row.text, initialOffset + static_cast<std::uint64_t>(offset));
-                    viewportLastBuildMeasuredCharacters_ = SaturatingAdd(
-                        viewportLastBuildMeasuredCharacters_, static_cast<std::uint64_t>(row.text.size()));
-                    row.displayText = std::move(layout.displayText);
-                    row.displayBoundary = std::move(layout.displayBoundary);
-                    row.xBoundary = std::move(layout.xBoundary);
-                    row.scalarBoundary = std::move(layout.scalarBoundary);
-                }
-                if (rows.empty()) {
-                    viewportLastLogicalAnchor_ = row.logicalAnchor;
-                    viewportLastSegmentStart_ = row.segmentStart;
-                    viewportLastSegmentEnd_ = row.segmentEnd;
-                }
-                rows.push_back(std::move(row));
-                emitted = true;
-                offset = end;
-            } while (offset < text.size() && rows.size() < static_cast<std::size_t>(rowCount));
-            if (!emitted && rows.size() < static_cast<std::size_t>(rowCount)) {
-                CachedViewportRow row;
-                row.line = logicalLine;
-                row.start = start;
-                row.contentEnd = contentEnd;
-                row.nextLineStart = nextLineStart;
-                row.segmentStart = row.segmentEnd = viewportStart;
-                row.logicalAnchor = viewportStart;
-                row.available = true;
-                rows.push_back(std::move(row));
-            }
-            ++logicalLine;
         }
     }
     viewportRows_ = std::move(rows);
     viewportCacheTopLine_ = topLine_;
     viewportCacheGeneration_ = generation;
     viewportCacheLayoutRevision_ = layoutRevision_;
-    viewportCacheTopWrapOffset_ = topWrapOffset_;
+    viewportCacheTopWrapPosition_ = topWrapPosition_;
     viewportCacheHorizontalOffset_ = horizontalOffset_;
     viewportCacheHorizontalMaximumOffset_ = horizontalMaximumOffset_;
     viewportCacheWidth_ = client.right - client.left;
@@ -1752,8 +1637,8 @@ void LargeFileView::RefreshCachedViewportLine(
 
 std::uint64_t LargeFileView::IndexedLineCount() const
 {
-    std::lock_guard<std::mutex> lock(lineMutex_);
-    return static_cast<std::uint64_t>(lineOffsets_.size());
+    std::lock_guard<std::mutex> lock(documentMutex_);
+    return appendedLineBreaks_ + 1U;
 }
 
 std::uint64_t LargeFileView::VisibleLineCount() const
@@ -1798,12 +1683,6 @@ std::uint64_t LargeFileView::EstimatedTotalLines() const
     return std::max<std::uint64_t>(1U, (fileData / roughBytesPerLine) + 1U);
 }
 
-int LargeFileView::LineToPosition(std::uint64_t line) const
-{
-    const std::uint64_t total = EstimatedTotalLines();
-    return classic_notepad::LargeFileScrollMapping::Create(total, VisibleLineCount()).TopToPosition(line);
-}
-
 std::uint64_t LargeFileView::PositionToLine(int position) const
 {
     const std::uint64_t total = EstimatedTotalLines();
@@ -1818,48 +1697,15 @@ void LargeFileView::RefreshScrollBars()
     }
     const std::uint64_t total = EstimatedTotalLines();
     const std::uint64_t page = VisibleLineCount();
-    const classic_notepad::LargeFileScrollMapping verticalMapping =
-        classic_notepad::LargeFileScrollMapping::Create(total, page);
     if (wordWrap_) {
-        // Wrapped scrolling is anchored to a visual continuation within a
-        // logical line. The unwrapped page mapping cannot clamp that anchor:
-        // a short document may have more wrapped rows than logical lines.
-        if (indexingComplete_.load()) {
-            std::lock_guard<std::mutex> lock(documentMutex_);
-            if (document_ != nullptr) {
-                const std::uint64_t logicalLineCount = document_->LineCount();
-                const std::uint64_t lastLogicalLine = logicalLineCount == 0U
-                    ? 0U : logicalLineCount - 1U;
-                if (topLine_ > lastLogicalLine) {
-                    topLine_ = lastLogicalLine;
-                    topWrapOffset_ = 0U;
-                    InvalidateViewportCache();
-                } else {
-                    std::uint64_t lineStart = 0U;
-                    std::uint64_t contentEnd = 0U;
-                    std::uint64_t nextLineStart = 0U;
-                    std::wstring error;
-                    if (document_->LineRange(topLine_, lineStart, contentEnd, nextLineStart, error)) {
-                        std::uint64_t boundedOffset = std::min(topWrapOffset_, contentEnd - lineStart);
-                        while (boundedOffset > 0U &&
-                            !document_->IsCharacterBoundary(lineStart + boundedOffset, error)) {
-                            --boundedOffset;
-                        }
-                        if (boundedOffset != topWrapOffset_) {
-                            topWrapOffset_ = boundedOffset;
-                            InvalidateViewportCache();
-                        }
-                    }
-                }
-            }
-        } else if (topLine_ >= total) {
-            topLine_ = total == 0U ? 0U : total - 1U;
-            topWrapOffset_ = 0U;
-            InvalidateViewportCache();
-        }
-    } else if (topLine_ > verticalMapping.MaximumTop()) {
+        horizontalOffset_ = horizontalMaximumOffset_ = 0;
+        if (indexingComplete_.load()) RebuildViewportCache(page + 2U);
+    }
+    const auto verticalMapping = wordWrap_ && indexingComplete_.load()
+        ? wrapped_.ScrollMapping()
+        : classic_notepad::LargeFileScrollMapping::Create(total, page);
+    if (!wordWrap_ && topLine_ > verticalMapping.MaximumTop()) {
         topLine_ = verticalMapping.MaximumTop();
-        topWrapOffset_ = 0U;
         InvalidateViewportCache();
     }
     SCROLLINFO vertical{};
@@ -1869,7 +1715,7 @@ void LargeFileView::RefreshScrollBars()
     vertical.nMax = verticalMapping.RangeMaximum();
     if (indexingComplete_.load()) {
         vertical.nPage = static_cast<UINT>(verticalMapping.Page());
-        vertical.nPos = verticalMapping.TopToPosition(topLine_);
+        vertical.nPos = verticalMapping.TopToPosition(wordWrap_ ? wrapped_.ScrollOffset() : topLine_);
     } else {
         // Do not continuously remap a dragging thumb from a changing global
         // line estimate. Keyboard/caret navigation remains available inside
@@ -1878,8 +1724,19 @@ void LargeFileView::RefreshScrollBars()
         vertical.nPage = static_cast<UINT>(vertical.nMax + 1);
         vertical.nPos = 0;
     }
-    SetScrollInfo(window_, SB_VERT, &vertical, TRUE);
-    EnableScrollBar(window_, SB_VERT, indexingComplete_.load() ? ESB_ENABLE_BOTH : ESB_DISABLE_BOTH);
+    // In dark mode the host draws the same scrollbars as for ordinary notes.
+    // Both styles use the same full-width track positions and range.
+    verticalScroll_ = vertical;
+    if (!darkMode_) {
+        SetScrollInfo(window_, SB_VERT, &vertical, TRUE);
+        if (verticalMapping.MaximumTop() > 0) {
+            EnableScrollBar(window_, SB_VERT, indexingComplete_.load() ? ESB_ENABLE_BOTH : ESB_DISABLE_BOTH);
+        }
+    }
+    if (wordWrap_) {
+        horizontalScroll_ = {};
+        return;
+    }
 
     RECT client{};
     GetClientRect(window_, &client);
@@ -1911,59 +1768,57 @@ void LargeFileView::RefreshScrollBars()
     horizontal.nMax = contentWidth - 1;
     horizontal.nPage = static_cast<UINT>(clientWidth);
     horizontal.nPos = horizontalOffset_;
-    SetScrollInfo(window_, SB_HORZ, &horizontal, TRUE);
-    ShowScrollBar(window_, SB_HORZ, wordWrap_ ? FALSE : TRUE);
+    horizontalScroll_ = horizontal;
+    if (!darkMode_) {
+        SetScrollInfo(window_, SB_HORZ, &horizontal, TRUE);
+        ShowScrollBar(window_, SB_HORZ, horizontalMaximumOffset_ > 0);
+    }
 }
 
 void LargeFileView::SetTopLine(std::uint64_t line)
 {
     const std::uint64_t total = EstimatedTotalLines();
-    const std::uint64_t maximumTop = wordWrap_
-        ? (total == 0U ? 0U : total - 1U)
-        : classic_notepad::LargeFileScrollMapping::Create(total, VisibleLineCount()).MaximumTop();
-    topLine_ = maximumTop;
-    topLine_ = std::min(line, topLine_);
-    topWrapOffset_ = 0;
+    const auto maximumTop = classic_notepad::LargeFileScrollMapping::Create(total, VisibleLineCount()).MaximumTop();
+    topLine_ = std::min(line, maximumTop);
     InvalidateViewportCache();
     RefreshScrollBars();
     InvalidateRect(window_, nullptr, FALSE);
     NotifyStateChanged();
 }
 
+void LargeFileView::ScrollWrapped(std::uint64_t anchor, int moveRows)
+{
+    topWrapPosition_ = anchor;
+    InvalidateViewportCache();
+    RebuildViewportCache(VisibleLineCount() + 2U, moveRows);
+    RefreshScrollBars();
+    UpdateCaret();
+    NotifyStateChanged();
+}
+
 void LargeFileView::ScrollVertical(int command, int trackPosition)
 {
     const std::uint64_t page = VisibleLineCount();
-    if (wordWrap_ && (command == SB_LINEDOWN || command == SB_PAGEDOWN)) {
-        RebuildViewportCache(page + 2U);
-        if (viewportRows_.size() > 1U) {
-            const std::size_t amount = command == SB_LINEDOWN ? 1U :
-                std::min<std::size_t>(viewportRows_.size() - 1U, static_cast<std::size_t>(page - 1U));
-            const CachedViewportRow& row = viewportRows_[amount];
-            topLine_ = row.line;
-            topWrapOffset_ = row.segmentStart - row.start;
-            InvalidateViewportCache();
-            RefreshScrollBars();
-            InvalidateRect(window_, nullptr, FALSE);
-            NotifyStateChanged();
+    if (wordWrap_) {
+        const int step = std::max(1, static_cast<int>(page) - 1);
+        switch (command) {
+        case SB_LINEUP: ScrollWrapped(topWrapPosition_, -1); break;
+        case SB_LINEDOWN: ScrollWrapped(topWrapPosition_, 1); break;
+        case SB_PAGEUP: ScrollWrapped(topWrapPosition_, -step); break;
+        case SB_PAGEDOWN: ScrollWrapped(topWrapPosition_, step); break;
+        case SB_TOP: ScrollWrapped(0, 0); break;
+        case SB_BOTTOM: ScrollWrapped((std::numeric_limits<std::uint64_t>::max)(), 0); break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: {
+            if (!indexingComplete_.load()) return;
+            const auto mapping = wrapped_.ScrollMapping();
+            if (trackPosition != mapping.TopToPosition(wrapped_.ScrollOffset())) {
+                ScrollWrapped(mapping.PositionToTop(std::max(0, trackPosition)), 0);
+            }
+            break;
         }
-        return;
-    }
-    if (wordWrap_ && command == SB_LINEUP && topWrapOffset_ > 0U) {
-        const std::uint64_t wanted = topWrapOffset_;
-        topWrapOffset_ = 0;
-        InvalidateViewportCache();
-        RebuildViewportCache(4096U);
-        std::size_t current = 0;
-        while (current < viewportRows_.size() && viewportRows_[current].line == topLine_ &&
-               viewportRows_[current].segmentStart - viewportRows_[current].start < wanted) ++current;
-        if (current > 0U) --current;
-        if (current < viewportRows_.size()) {
-            topWrapOffset_ = viewportRows_[current].segmentStart - viewportRows_[current].start;
+        default: break;
         }
-        InvalidateViewportCache();
-        RefreshScrollBars();
-        InvalidateRect(window_, nullptr, FALSE);
-        NotifyStateChanged();
         return;
     }
     switch (command) {
@@ -2006,96 +1861,6 @@ void LargeFileView::ScrollHorizontal(int command, int trackPosition)
     InvalidateRect(window_, nullptr, FALSE);
     UpdateCaret();
     NotifyStateChanged();
-}
-
-bool LargeFileView::GetLineBounds(
-    std::uint64_t zeroBasedLine,
-    std::uint64_t& start,
-    std::uint64_t& end,
-    bool& knownEnd) const
-{
-    std::lock_guard<std::mutex> lock(lineMutex_);
-    if (zeroBasedLine >= lineOffsets_.size()) {
-        return false;
-    }
-    start = lineOffsets_[static_cast<std::size_t>(zeroBasedLine)];
-    if (zeroBasedLine + 1U < lineOffsets_.size()) {
-        end = lineOffsets_[static_cast<std::size_t>(zeroBasedLine + 1U)];
-        knownEnd = true;
-    } else {
-        end = fileSize_;
-        knownEnd = indexingComplete_.load();
-    }
-    return true;
-}
-
-bool LargeFileView::ReadLine(std::uint64_t zeroBasedLine, std::wstring& text, bool& available) const
-{
-    text.clear();
-    available = false;
-    std::uint64_t start = 0;
-    std::uint64_t end = 0;
-    bool knownEnd = false;
-    if (!GetLineBounds(zeroBasedLine, start, end, knownEnd) || end < start) {
-        return true;
-    }
-    const std::uint64_t byteCount = end - start;
-    const std::size_t requested = static_cast<std::size_t>(std::min<std::uint64_t>(byteCount, kRenderedLineByteLimit));
-    std::vector<std::uint8_t> bytes;
-    if (!CopyBytes(start, requested, bytes)) {
-        return false;
-    }
-    available = true;
-    const bool truncated = byteCount > static_cast<std::uint64_t>(requested) || !knownEnd;
-    if (knownEnd && !truncated) {
-        if (encoding_ == classic_notepad::LargeFileEncoding::Utf8) {
-            while (!bytes.empty() && (bytes.back() == '\r' || bytes.back() == '\n')) {
-                bytes.pop_back();
-            }
-        } else {
-            while (bytes.size() >= 2U) {
-                const std::size_t index = bytes.size() - 2U;
-                const std::uint16_t unit = static_cast<std::uint16_t>(bytes[index]) |
-                    (static_cast<std::uint16_t>(bytes[index + 1U]) << 8U);
-                if (unit != static_cast<std::uint16_t>('\r') && unit != static_cast<std::uint16_t>('\n')) {
-                    break;
-                }
-                bytes.resize(index);
-            }
-        }
-    }
-
-    if (encoding_ == classic_notepad::LargeFileEncoding::Utf8) {
-        std::size_t usable = bytes.size();
-        int length = 0;
-        while (usable > 0U) {
-            length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                reinterpret_cast<const char*>(bytes.data()), static_cast<int>(usable), nullptr, 0);
-            if (length > 0) {
-                break;
-            }
-            --usable;
-        }
-        if (usable > 0U && length > 0) {
-            text.resize(static_cast<std::size_t>(length));
-            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(bytes.data()),
-                static_cast<int>(usable), text.data(), length);
-        }
-    } else {
-        const std::size_t usable = bytes.size() - (bytes.size() % 2U);
-        text.reserve(usable / 2U);
-        for (std::size_t index = 0; index < usable; index += 2U) {
-            text.push_back(static_cast<wchar_t>(static_cast<std::uint16_t>(bytes[index]) |
-                (static_cast<std::uint16_t>(bytes[index + 1U]) << 8U)));
-        }
-        if (!text.empty() && text.back() >= 0xD800 && text.back() <= 0xDBFF) {
-            text.pop_back();
-        }
-    }
-    if (truncated) {
-        text += L" …";
-    }
-    return true;
 }
 
 std::wstring LargeFileView::IndexingMessage() const
@@ -2174,75 +1939,62 @@ void LargeFileView::Paint(HDC deviceContext, const RECT& invalidRect)
         else RebuildViewportCache(VisibleLineCount() + 2U);
     }
     for (std::uint64_t index = firstRow; index < visible && y < client.bottom; ++index, y += lineHeight) {
-        std::uint64_t line = SaturatingAdd(topLine_, index);
-        std::wstring text;
-        bool available = false;
-        std::uint64_t lineStart = 0;
-        std::uint64_t lineEnd = 0;
-        std::uint64_t nextLineStart = 0;
-        const CachedViewportRow* cachedRow = nullptr;
-        if (editedReady) {
-            const std::uint64_t cacheIndex = index;
-            if (viewportCacheValid_ && cacheIndex < viewportRows_.size()) {
-                const CachedViewportRow& row = viewportRows_[static_cast<std::size_t>(cacheIndex)];
-                cachedRow = &row;
-                line = row.line;
-                available = row.available;
-                lineStart = row.segmentStart;
-                lineEnd = row.segmentEnd;
-                nextLineStart = row.nextLineStart;
-                text = row.text;
-            }
-        } else if (!ReadLine(line, text, available)) {
-            text = L"Unable to read mapped file data."; available = true;
-        }
-        if (!available) {
-            if (!showedAny) {
-                text = IndexingMessage();
-                TextOutW(buffer, 4 - horizontalOffset_, y, text.c_str(), static_cast<int>(text.size()));
-            }
-            break;
-        }
+        if (!editedReady || !viewportCacheValid_ || index >= viewportRows_.size()) break;
+        const auto& row = viewportRows_[static_cast<std::size_t>(index)];
+        if (!row.available) break;
         showedAny = true;
-        const std::uint64_t selectedStart = std::min(selectionStart_, selectionEnd_);
-        const std::uint64_t selectedEnd = std::max(selectionStart_, selectionEnd_);
-        int x = cachedRow != nullptr ? cachedRow->drawOriginX
-            : 4 - (wordWrap_ ? 0 : horizontalOffset_);
-        TextLayout fallbackLayout;
-        const std::wstring* displayText = nullptr;
-        const std::vector<int>* xBoundary = nullptr;
-        std::size_t paintedCharacters = text.size();
-        if (cachedRow != nullptr && cachedRow->xBoundary.size() == text.size() + 1U) {
-            displayText = &cachedRow->displayText;
-            xBoundary = &cachedRow->xBoundary;
-        } else {
-            paintedCharacters = static_cast<std::size_t>(std::min<std::uint64_t>(
-                static_cast<std::uint64_t>(text.size()), std::min<std::uint64_t>(
-                    static_cast<std::uint64_t>(std::max<LONG>(1L, width)) + 2U * kViewportContextCharacters,
-                    static_cast<std::uint64_t>((std::numeric_limits<int>::max)()))));
-            const std::wstring paintedText(text.data(), paintedCharacters);
-            InjectPresentationAllocationFailureForTesting(true);
-            fallbackLayout = LayoutText(buffer, paintedText);
-            displayText = &fallbackLayout.displayText;
-            xBoundary = &fallbackLayout.xBoundary;
-        }
-        if (displayText == nullptr || xBoundary == nullptr) continue;
-        TextOutW(buffer, x, y, displayText->c_str(), static_cast<int>(displayText->size()));
-        if (editedReady && selectedStart < lineEnd && selectedEnd > lineStart) {
-            const std::size_t first = static_cast<std::size_t>(std::min<std::uint64_t>(paintedCharacters, selectedStart > lineStart ? selectedStart - lineStart : 0U));
-            const std::size_t last = static_cast<std::size_t>(std::min<std::uint64_t>(paintedCharacters, selectedEnd - lineStart));
-            const int selectionLeft = (*xBoundary)[first];
-            const int selectionWidth = std::max(1, (*xBoundary)[last] - selectionLeft);
-            RECT selectionRect{x + selectionLeft, y, x + selectionLeft + selectionWidth, y + lineHeight};
+        const auto lineStart = row.segmentStart;
+        const auto lineEnd = row.segmentEnd;
+        const int x = row.drawOriginX;
+        const auto paintedCharacters = row.text.size();
+        TextLayout fallback;
+        const bool measured = row.xBoundary.size() == paintedCharacters + 1;
+        if (!measured) fallback = LayoutText(buffer, row.text, wordWrap_ ? 0 : row.segmentStart - row.start);
+        const auto& positions = measured ? row.xBoundary : fallback.xBoundary;
+        const auto& offsets = measured ? row.displayBoundary : fallback.displayBoundary;
+        const auto& display = measured ? row.displayText : fallback.displayText;
+        const auto& scalar = measured ? row.scalarBoundary : fallback.scalarBoundary;
+
+        // A bounded decoding window still includes off-screen context. Skip
+        // it before drawing, especially when tabs add thousands of spaces.
+        const auto afterLeft = std::lower_bound(positions.begin(), positions.end(), -static_cast<std::int64_t>(x));
+        auto begin = static_cast<std::size_t>(afterLeft - positions.begin());
+        if (begin != 0) --begin;
+        if (!scalar[begin]) --begin;
+        const auto right = std::lower_bound(positions.begin(), positions.end(), static_cast<std::int64_t>(width) - x);
+        auto end = std::min(paintedCharacters, static_cast<std::size_t>(right - positions.begin()));
+        if (!scalar[end]) ++end;
+        const auto draw = [&] {
+            for (auto i = begin; i < end;) {
+                auto next = std::min(i + 4096U, end);
+                if (offsets[next] - offsets[i] > 4096U) {
+                    const auto beyond = std::upper_bound(offsets.begin() + i, offsets.begin() + next, offsets[i] + 4096U);
+                    next = static_cast<std::size_t>(beyond - offsets.begin() - 1);
+                }
+                if (!scalar[next]) --next;
+                TextOutW(buffer, x + positions[i], y, display.data() + offsets[i],
+                    static_cast<int>(offsets[next] - offsets[i]));
+                i = next;
+            }
+        };
+        draw();
+        const auto selectedStart = std::min(selectionStart_, selectionEnd_);
+        const auto selectedEnd = std::max(selectionStart_, selectionEnd_);
+        if (selectedStart < lineEnd && selectedEnd > lineStart) {
+            const auto first = static_cast<std::size_t>(std::max(selectedStart, lineStart) - lineStart);
+            const auto last = static_cast<std::size_t>(std::min(selectedEnd, lineEnd) - lineStart);
+            const int left = x + positions[first];
+            RECT selectionRect{left, y, std::max(left + 1, x + positions[last]), y + lineHeight};
             HBRUSH selectionBrush = CreateSolidBrush(darkMode_ ? RGB(54, 84, 120) : RGB(0, 120, 215));
             FillRect(buffer, &selectionRect, selectionBrush);
             DeleteObject(selectionBrush);
-            SetTextColor(buffer, darkMode_ ? RGB(255, 255, 255) : RGB(255, 255, 255));
             const int saved = SaveDC(buffer);
-            IntersectClipRect(buffer, selectionRect.left, selectionRect.top, selectionRect.right, selectionRect.bottom);
-            TextOutW(buffer, x, y, displayText->c_str(), static_cast<int>(displayText->size()));
-            RestoreDC(buffer, saved);
-            SetTextColor(buffer, textColor);
+            if (saved) {
+                SetTextColor(buffer, RGB(255, 255, 255));
+                IntersectClipRect(buffer, selectionRect.left, selectionRect.top, selectionRect.right, selectionRect.bottom);
+                draw();
+                RestoreDC(buffer, saved);
+            }
         }
         const bool spellingBatchCurrent = editedReady && classic_notepad::SpellingBatchIsCurrent(
             spellingBatch_, {sessionId_, editedGeneration, viewportCacheLayoutRevision_});
@@ -2258,10 +2010,10 @@ void LargeFileView::Paint(HDC deviceContext, const RECT& invalidRect)
                 const int underlineY = std::min<int>(y + lineHeight - 2, y + static_cast<int>(metrics.tmAscent) + 2);
                 HPEN pen = CreatePen(PS_SOLID, 1, RGB(220, 45, 45));
                 HGDIOBJ oldPen = SelectObject(buffer, pen);
-                const int left = x + (*xBoundary)[first];
-                const int right = x + std::max((*xBoundary)[first] + 2, (*xBoundary)[last]);
+                const int left = std::max(0, x + positions[first]);
+                const int finish = std::min(width, x + std::max(positions[first] + 2, positions[last]));
                 MoveToEx(buffer, left, underlineY, nullptr);
-                for (int pixel = left + 2, phase = 1; pixel <= right; pixel += 2, phase = -phase) {
+                for (int pixel = left + 2, phase = 1; pixel <= finish; pixel += 2, phase = -phase) {
                     LineTo(buffer, pixel, underlineY + phase);
                 }
                 SelectObject(buffer, oldPen);
@@ -2269,7 +2021,7 @@ void LargeFileView::Paint(HDC deviceContext, const RECT& invalidRect)
             }
         }
     }
-    if (!showedAny) {
+    if (!showedAny && !editedReady) {
         const std::wstring message = IndexingMessage();
         TextOutW(buffer, 4, 4, message.c_str(), static_cast<int>(message.size()));
     }
@@ -2286,6 +2038,7 @@ void LargeFileView::Paint(HDC deviceContext, const RECT& invalidRect)
 
 void LargeFileView::DestroyTextCaret()
 {
+    caretRectangle_ = {};
     if (caretCreated_) {
         HideCaret(window_);
         DestroyCaret();
@@ -2370,7 +2123,8 @@ bool LargeFileView::FindCachedRowForPosition(std::uint64_t position, std::size_t
             return true;
         }
         if (position == row.segmentEnd &&
-            (row.segmentEnd == row.contentEnd || index + 1U == viewportRows_.size() ||
+            (!row.continues || (wordWrap_ && trailingCaret_ && position == caretPosition_) ||
+             index + 1U == viewportRows_.size() ||
              viewportRows_[index + 1U].segmentStart != position)) {
             rowIndex = index;
             return true;
@@ -2379,8 +2133,32 @@ bool LargeFileView::FindCachedRowForPosition(std::uint64_t position, std::size_t
     return false;
 }
 
-void LargeFileView::EnsureCaretVisible()
+bool LargeFileView::CaretInViewport() const
 {
+    std::size_t index = 0;
+    if (!FindCachedRowForPosition(caretPosition_, index) || index >= VisibleLineCount()) return false;
+    const auto& row = viewportRows_[index];
+    const auto offset = caretPosition_ - row.segmentStart;
+    if (offset >= row.xBoundary.size()) return false;
+    const int x = row.drawOriginX + row.xBoundary[offset];
+    return x >= 0 && x + 2 <= viewportCacheWidth_;
+}
+
+void LargeFileView::EnsurePositionVisible(std::uint64_t position)
+{
+    if (wordWrap_) {
+        const auto visible = VisibleLineCount();
+        RebuildViewportCache(visible + 2U);
+        std::size_t row = 0;
+        if (!FindCachedRowForPosition(position, row) || row >= visible) {
+            const bool below = position > topWrapPosition_;
+            topWrapPosition_ = position;
+            InvalidateViewportCache();
+            RebuildViewportCache(visible + 2U, below ? 1 - static_cast<int>(visible) : 0);
+        }
+        RefreshScrollBars();
+        return;
+    }
     classic_notepad::LargeDocumentLineColumn coordinate;
     std::uint64_t lineStart = 0;
     std::uint64_t lineEnd = 0;
@@ -2388,69 +2166,8 @@ void LargeFileView::EnsureCaretVisible()
     std::wstring error;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error) ||
+        if (document_ == nullptr || !document_->PositionToLineColumn(position, coordinate, error) ||
             !document_->LineRange(coordinate.line, lineStart, lineEnd, nextLineStart, error)) return;
-    }
-    if (wordWrap_) {
-        if (coordinate.line < topLine_) {
-            topLine_ = coordinate.line;
-            topWrapOffset_ = 0;
-            InvalidateViewportCache();
-        }
-        RebuildViewportCache(VisibleLineCount() + 2U);
-        std::size_t row = 0;
-        if (!FindCachedRowForPosition(caretPosition_, row) || row >= VisibleLineCount()) {
-            topLine_ = coordinate.line;
-            const bool caretAtLineEnd = caretPosition_ == lineEnd && coordinate.column > 0U;
-            std::uint64_t backtrack = 0U;
-            if (caretAtLineEnd) {
-                RECT client{};
-                GetClientRect(window_, &client);
-                const std::uint64_t wrapWidth = static_cast<std::uint64_t>(std::max(
-                    1L, client.right - client.left - 8L));
-                std::uint64_t averageCharacterWidth = 8U;
-                HDC dc = GetDC(window_);
-                if (dc != nullptr) {
-                    HGDIOBJ oldFont = SelectObject(dc, font_ != nullptr ? font_ : GetStockObject(DEFAULT_GUI_FONT));
-                    TEXTMETRICW metrics{};
-                    if (GetTextMetricsW(dc, &metrics)) {
-                        averageCharacterWidth = static_cast<std::uint64_t>(std::max(1L, metrics.tmAveCharWidth));
-                    }
-                    SelectObject(dc, oldFont);
-                    ReleaseDC(window_, dc);
-                }
-                const std::uint64_t charactersPerRow = std::max<std::uint64_t>(
-                    1U, wrapWidth / averageCharacterWidth);
-                const std::uint64_t visibleRows = std::max<std::uint64_t>(
-                    1U, VisibleLineCount() > 1U ? VisibleLineCount() - 1U : 1U);
-                const std::uint64_t maximum = (std::numeric_limits<std::uint64_t>::max)();
-                const std::uint64_t pageCharacters = charactersPerRow > maximum / visibleRows
-                    ? maximum : charactersPerRow * visibleRows;
-                backtrack = std::min(coordinate.column, std::max<std::uint64_t>(1U, pageCharacters));
-            }
-
-            // A caret at EOF belongs to the end of the final non-empty
-            // wrapped segment. Starting the viewport exactly at EOF produces
-            // an empty row, so back up by an estimated page and narrow that
-            // bounded suffix until the measured wrapped rows contain the caret.
-            // Mid-line navigation retains its existing immediate-caret anchor.
-            for (unsigned int attempt = 0U; attempt < 16U; ++attempt) {
-                topWrapOffset_ = caretAtLineEnd
-                    ? coordinate.column - backtrack
-                    : coordinate.column;
-                InvalidateViewportCache();
-                RebuildViewportCache(VisibleLineCount() + 2U);
-                if (FindCachedRowForPosition(caretPosition_, row) && row < VisibleLineCount()) {
-                    break;
-                }
-                if (!caretAtLineEnd || backtrack <= 1U) {
-                    break;
-                }
-                backtrack = std::max<std::uint64_t>(1U, backtrack / 2U);
-            }
-        }
-        RefreshScrollBars();
-        return;
     }
     const std::uint64_t visible = VisibleLineCount();
     if (coordinate.line < topLine_) {
@@ -2465,10 +2182,10 @@ void LargeFileView::EnsureCaretVisible()
     GetClientRect(window_, &client);
     RebuildViewportCache(visible + 2U);
     std::size_t rowIndex = 0;
-    bool inside = FindCachedRowForPosition(caretPosition_, rowIndex);
+    bool inside = FindCachedRowForPosition(position, rowIndex);
     if (inside && rowIndex < viewportRows_.size()) {
         const CachedViewportRow& row = viewportRows_[rowIndex];
-        const std::uint64_t local = caretPosition_ - row.segmentStart;
+        const std::uint64_t local = position - row.segmentStart;
         if (local < row.xBoundary.size()) {
             const int x = row.drawOriginX + row.xBoundary[static_cast<std::size_t>(local)];
             if (x >= 4 && x <= client.right - 2L) return;
@@ -2476,12 +2193,12 @@ void LargeFileView::EnsureCaretVisible()
     }
 
     const std::uint64_t lineLength = lineEnd - lineStart;
-    const std::uint64_t caretColumn = caretPosition_ >= lineStart ? caretPosition_ - lineStart : 0U;
+    const std::uint64_t column = position >= lineStart ? position - lineStart : 0U;
     // Use the same row-length fraction that RebuildViewportCache converts back
     // into the visible logical anchor. Skipped-prefix pixel widths are only an
-    // approximation; local caret x is measured from the cached segment.
+    // approximation; local x is measured from the cached segment.
     const int newOffset = HorizontalOffsetAtLogicalColumn(
-        lineLength, caretColumn, horizontalMaximumOffset_);
+        lineLength, column, horizontalMaximumOffset_);
     if (newOffset != horizontalOffset_) {
         horizontalOffset_ = newOffset;
         InvalidateViewportCache();
@@ -2493,26 +2210,19 @@ void LargeFileView::EnsureCaretVisible()
 void LargeFileView::UpdateCaret()
 {
     if (!focused_ || window_ == nullptr) return;
-    classic_notepad::LargeDocumentLineColumn coordinate;
-    std::wstring error;
-    {
-        std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error)) return;
-    }
     RECT client{};
     GetClientRect(window_, &client);
     std::uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ != nullptr) generation = document_->Generation();
+        if (document_ == nullptr) return;
+        generation = document_->Generation();
     }
     if (!ViewportCacheMatches(generation, client)) RebuildViewportCache(VisibleLineCount() + 2U);
     else ++viewportCacheHits_;
     std::size_t visualRow = 0;
     const std::uint64_t visible = VisibleLineCount();
-    if ((!wordWrap_ && (coordinate.line < topLine_ ||
-            (coordinate.line >= topLine_ && coordinate.line - topLine_ >= visible))) ||
-        !FindCachedRowForPosition(caretPosition_, visualRow) || visualRow >= VisibleLineCount()) {
+    if (!FindCachedRowForPosition(caretPosition_, visualRow) || visualRow >= visible) {
         // Caret updates also run after repaint and scroll messages. They must
         // not undo an explicit user scroll by moving the viewport back to an
         // off-screen caret. Caret-moving paths call EnsureCaretVisible before
@@ -2550,7 +2260,7 @@ void LargeFileView::UpdateCaret()
         (static_cast<LONG>(visualRow) + 1) * caretHeight};
 }
 
-void LargeFileView::MoveCaret(std::uint64_t position, bool extendSelection, bool preservePreferredX)
+void LargeFileView::MoveCaret(std::uint64_t position, bool extendSelection, bool preservePreferredX, bool trailing)
 {
     std::wstring error;
     {
@@ -2565,6 +2275,7 @@ void LargeFileView::MoveCaret(std::uint64_t position, bool extendSelection, bool
         allSelected_ = selectionStart_ == 0U && selectionEnd_ == document_->CharacterCount();
         ++selectionRevision_;
     }
+    trailingCaret_ = trailing;
     if (!preservePreferredX) preferredXValid_ = false;
     EnsureCaretVisible();
     InvalidateRect(window_, nullptr, FALSE);
@@ -2806,36 +2517,39 @@ void LargeFileView::MoveVertical(int lines, bool extendSelection)
         if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error)) return;
         totalLines = document_->LineCount();
     }
+
+    if (wordWrap_) {
+        const int visible = static_cast<int>(VisibleLineCount());
+        RebuildViewportCache(visible + 2U);
+        std::size_t current = 0;
+        if (!FindCachedRowForPosition(caretPosition_, current) || current >= static_cast<std::size_t>(visible)) {
+            EnsureCaretVisible();
+            if (!FindCachedRowForPosition(caretPosition_, current)) return;
+        }
+        const auto& from = viewportRows_[current];
+        if (!preferredXValid_) {
+            const auto offset = static_cast<std::size_t>(caretPosition_ - from.segmentStart);
+            if (offset >= from.xBoundary.size()) return;
+            preferredX_ = from.drawOriginX + from.xBoundary[offset];
+            preferredXValid_ = true;
+        }
+        int target = static_cast<int>(current) + lines;
+        if (target < 0 || target >= visible) {
+            const int bounded = std::clamp(target, 0, visible - 1);
+            ScrollWrapped(topWrapPosition_, target - bounded);
+            target = bounded;
+        }
+        if (viewportRows_.empty()) return;
+        const auto& row = viewportRows_[std::min<std::size_t>(target, viewportRows_.size() - 1)];
+        const auto offset = classic_notepad::windows::ClosestTextBoundary(
+            row.xBoundary, row.scalarBoundary, preferredX_ - row.drawOriginX);
+        MoveCaret(row.segmentStart + offset, extendSelection, true, row.continues && offset == row.text.size());
+        return;
+    }
     if (!preferredXValid_) {
         POINT caret{};
-        if (GetCaretPos(&caret)) preferredX_ = caret.x;
-        else preferredX_ = static_cast<int>(coordinate.column) * 8;
+        preferredX_ = GetCaretPos(&caret) ? caret.x : 4;
         preferredXValid_ = true;
-    }
-    if (wordWrap_) {
-        const std::uint64_t visibleRows = VisibleLineCount();
-        RebuildViewportCache(visibleRows + 2U);
-        std::size_t currentRow = 0;
-        if (!FindCachedRowForPosition(caretPosition_, currentRow)) return;
-        std::int64_t target = static_cast<std::int64_t>(currentRow) + lines;
-        if (target < 0) {
-            for (std::int64_t count = 0; count < -target; ++count) ScrollVertical(SB_LINEUP, 0);
-            RebuildViewportCache(visibleRows + 2U);
-            target = 0;
-        } else if (target >= static_cast<std::int64_t>(viewportRows_.size())) {
-            target = static_cast<std::int64_t>(viewportRows_.size()) - 1;
-        }
-        if (target < 0 || static_cast<std::size_t>(target) >= viewportRows_.size()) return;
-        HDC dc = GetDC(window_); TEXTMETRICW metrics{};
-        if (dc != nullptr) {
-            HGDIOBJ old = SelectObject(dc, font_ != nullptr ? font_ : GetStockObject(DEFAULT_GUI_FONT));
-            GetTextMetricsW(dc, &metrics); SelectObject(dc, old); ReleaseDC(window_, dc);
-        }
-        POINT point{preferredX_, static_cast<LONG>(target) *
-            std::max(1, static_cast<int>(metrics.tmHeight + metrics.tmExternalLeading)) + 1};
-        std::uint64_t position = caretPosition_;
-        if (HitTest(point, position)) MoveCaret(position, extendSelection, true);
-        return;
     }
     const std::int64_t candidate = static_cast<std::int64_t>(coordinate.line) + lines;
     const std::uint64_t targetLine = static_cast<std::uint64_t>(std::clamp<std::int64_t>(
@@ -2863,9 +2577,10 @@ void LargeFileView::MoveLineEdge(bool end, bool control, bool extendSelection)
     if (wordWrap_ && !control) {
         RebuildViewportCache(VisibleLineCount() + 2U);
         std::size_t rowIndex = 0;
+        if (!FindCachedRowForPosition(caretPosition_, rowIndex)) EnsureCaretVisible();
         if (FindCachedRowForPosition(caretPosition_, rowIndex)) {
             position = end ? viewportRows_[rowIndex].segmentEnd : viewportRows_[rowIndex].segmentStart;
-            MoveCaret(position, extendSelection);
+            MoveCaret(position, extendSelection, false, end && viewportRows_[rowIndex].continues);
         }
         return;
     }
@@ -2980,6 +2695,8 @@ bool LargeFileView::GetSelection(std::uint64_t& start, std::uint64_t& end) const
 
 bool LargeFileView::SetSelection(std::uint64_t start, std::uint64_t end, std::wstring& errorMessage)
 {
+    trailingCaret_ = false;
+    preferredXValid_ = false;
     const std::uint64_t previousLayoutRevision = layoutRevision_;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
@@ -3014,32 +2731,49 @@ bool LargeFileView::GetTextRange(
     return document_->ReadRange(start, length, text, errorMessage);
 }
 
+bool LargeFileView::GetSelectedText(std::wstring& text, std::wstring& errorMessage) const
+{
+    text.clear();
+    std::lock_guard<std::mutex> lock(documentMutex_);
+    if (!EnsureEditable(errorMessage)) return false;
+    if (selectionEnd_ < selectionStart_ || selectionEnd_ - selectionStart_ > kClipboardCharacterLimit) {
+        errorMessage = L"The selected text is too large to place on the clipboard.";
+        return false;
+    }
+    return document_->ReadRange(selectionStart_, selectionEnd_ - selectionStart_, text, errorMessage);
+}
+
 bool LargeFileView::CopySelection(std::wstring& errorMessage)
 {
     std::wstring text;
-    {
-        std::lock_guard<std::mutex> lock(documentMutex_);
-        if (!EnsureEditable(errorMessage)) return false;
-        if (selectionEnd_ < selectionStart_ || selectionEnd_ - selectionStart_ > kClipboardCharacterLimit) {
-            errorMessage = L"The selected text is too large to place on the clipboard.";
-            return false;
-        }
-        if (!document_->ReadRange(selectionStart_, selectionEnd_ - selectionStart_, text, errorMessage)) return false;
-    }
-    if (!OpenClipboard(window_)) { errorMessage = L"The clipboard is currently unavailable."; return false; }
-    EmptyClipboard();
-    if (text.size() > ((std::numeric_limits<std::size_t>::max)() / sizeof(wchar_t)) - 1U) {
-        CloseClipboard(); errorMessage = L"The selected text is too large to place on the clipboard."; return false;
-    }
+    if (!GetSelectedText(text, errorMessage)) return false;
+    if (text.empty()) return true;
+
+    // Prepare the entire selection before disturbing the user's clipboard.
     const std::size_t bytes = (text.size() + 1U) * sizeof(wchar_t);
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (memory == nullptr) { CloseClipboard(); errorMessage = L"There is not enough memory for the clipboard selection."; return false; }
+    if (!memory) {
+        errorMessage = L"There is not enough memory for the clipboard selection.";
+        return false;
+    }
+    const auto release = OnScopeExit([&] { if (memory) GlobalFree(memory); });
     void* destination = GlobalLock(memory);
-    if (destination == nullptr) { GlobalFree(memory); CloseClipboard(); errorMessage = L"The clipboard selection could not be prepared."; return false; }
+    if (!destination) {
+        errorMessage = L"The clipboard selection could not be prepared.";
+        return false;
+    }
     std::memcpy(destination, text.c_str(), bytes);
     GlobalUnlock(memory);
-    if (SetClipboardData(CF_UNICODETEXT, memory) == nullptr) { GlobalFree(memory); CloseClipboard(); errorMessage = L"The clipboard selection could not be copied."; return false; }
-    CloseClipboard();
+    if (!OpenClipboard(window_)) {
+        errorMessage = L"The clipboard is currently unavailable.";
+        return false;
+    }
+    const auto close = OnScopeExit([] { CloseClipboard(); });
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory)) {
+        errorMessage = L"The clipboard selection could not be copied.";
+        return false;
+    }
+    memory = nullptr; // Clipboard owns it.
     return true;
 }
 
@@ -3109,6 +2843,7 @@ bool LargeFileView::PasteText(const std::wstring& text, std::wstring& errorMessa
 
 bool LargeFileView::CutSelection(std::wstring& errorMessage)
 {
+    if (selectionStart_ == selectionEnd_) return true;
     if (!CopySelection(errorMessage)) return false;
     return ReplaceSelection(L"", errorMessage);
 }
@@ -3348,14 +3083,6 @@ bool LargeFileView::Save(
     const std::uint64_t savedAppendedCharacter = appendedCharacter_;
     const std::uint64_t savedAppendedLineBreaks = appendedLineBreaks_;
     const classic_notepad::LargeFileEncoding savedEncoding = encoding_;
-    std::vector<std::uint64_t> savedLineOffsets;
-    std::vector<std::uint64_t> savedLineCharacterOffsets;
-    {
-        std::lock_guard<std::mutex> lock(lineMutex_);
-        savedLineOffsets = lineOffsets_;
-        savedLineCharacterOffsets = lineCharacterOffsets_;
-    }
-
     HANDLE recoveryFile = INVALID_HANDLE_VALUE;
     HANDLE recoveryMapping = nullptr;
     DWORD duplicateError = ERROR_SUCCESS;
@@ -3450,11 +3177,6 @@ bool LargeFileView::Save(
                     appendedLineBreaks_ = savedAppendedLineBreaks;
                     path_ = previousPath;
                     cancel_.store(false);
-                    {
-                        std::lock_guard<std::mutex> lineLock(lineMutex_);
-                        lineOffsets_ = std::move(savedLineOffsets);
-                        lineCharacterOffsets_ = std::move(savedLineCharacterOffsets);
-                    }
                     transaction.SetReopenFailure(reopenErrorCode, path);
                     errorMessage = transaction.ErrorMessage() + L" The original document remains open and dirty. " + reopenError;
                 }
@@ -3499,8 +3221,13 @@ bool LargeFileView::GoToLine(std::uint64_t oneBasedLine, std::wstring& errorMess
         allSelected_ = false;
         ++selectionRevision_;
     }
-    SetTopLine(oneBasedLine - 1U);
-    UpdateCaret();
+    preferredXValid_ = false;
+    if (wordWrap_) ScrollWrapped(caretPosition_, 0);
+    else {
+        SetTopLine(oneBasedLine - 1U);
+        EnsureCaretVisible();
+        UpdateCaret();
+    }
     return true;
 }
 
@@ -3513,16 +3240,8 @@ bool LargeFileView::GetLine(std::uint64_t oneBasedLine, std::wstring& text, std:
     }
     std::uint64_t start = 0, end = 0, next = 0;
     if (ReadEditedLine(oneBasedLine - 1U, start, end, next, text)) return true;
-    bool available = false;
-    if (!ReadLine(oneBasedLine - 1U, text, available)) {
-        errorMessage = L"The mapped file data could not be read.";
-        return false;
-    }
-    if (!available) {
-        errorMessage = L"That line has not been indexed yet.";
-        return false;
-    }
-    return true;
+    errorMessage = L"The requested line is outside the document or could not be read.";
+    return false;
 }
 
 LargeFileViewInfo LargeFileView::GetInfo() const
@@ -3548,19 +3267,10 @@ LargeFileViewInfo LargeFileView::GetInfo() const
     info.crCount = crCount_.load();
     info.characterCount = characterCount_.load();
     info.topLine = topLine_;
-    info.maximumTopLine = classic_notepad::LargeFileScrollMapping::Create(
-        EstimatedTotalLines(), VisibleLineCount()).MaximumTop();
     info.visibleLineCount = VisibleLineCount();
-    if (window_ != nullptr) {
-        SCROLLINFO scroll{};
-        scroll.cbSize = sizeof(scroll);
-        scroll.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-        if (GetScrollInfo(window_, SB_VERT, &scroll)) {
-            info.verticalScrollRangeMaximum = scroll.nMax;
-            info.verticalScrollPage = scroll.nPage;
-            info.verticalScrollPosition = scroll.nPos;
-        }
-    }
+    info.verticalScrollRangeMaximum = verticalScroll_.nMax;
+    info.verticalScrollPage = verticalScroll_.nPage;
+    info.verticalScrollPosition = verticalScroll_.nPos;
     info.saveProgressBytes = saveProgressBytes_.load();
     info.saveInProgress = saveInProgress_.load();
     info.paintGeneration = paintGeneration_.load();
@@ -3612,6 +3322,8 @@ LargeFileViewInfo LargeFileView::GetInfo() const
             }
         }
     }
+    info.maximumTopLine = wordWrap_ ? (info.totalLines == 0 ? 0 : info.totalLines - 1)
+        : classic_notepad::LargeFileScrollMapping::Create(info.totalLines, info.visibleLineCount).MaximumTop();
     {
         std::lock_guard<std::mutex> lock(operationMutex_);
         info.operationInProgress = operationInProgress_;
@@ -3755,33 +3467,12 @@ LRESULT LargeFileView::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_ERASEBKGND:
         return 1;
     case WM_SIZE: {
-        // A resize can shrink a wrapped viewport enough to clip a caret that
-        // was visible in the previous layout. Preserve an explicit scroll
-        // away from the caret, though: only re-anchor when the caret occupied
-        // the old cached viewport before this size change.
-        bool caretWasVisibleInWrappedViewport = false;
-        if (wordWrap_ && viewportCacheValid_ && viewportCacheWordWrap_ &&
-            viewportCacheTopLine_ == topLine_ && viewportCacheTopWrapOffset_ == topWrapOffset_ &&
-            viewportCacheLayoutRevision_ == layoutRevision_) {
-            std::size_t caretRow = 0;
-            if (FindCachedRowForPosition(caretPosition_, caretRow) && caretRow < viewportRows_.size()) {
-                const CachedViewportRow& row = viewportRows_[caretRow];
-                const std::uint64_t local = caretPosition_ >= row.segmentStart
-                    ? caretPosition_ - row.segmentStart : (std::numeric_limits<std::uint64_t>::max)();
-                const LONG caretHeight = caretRectangle_.bottom - caretRectangle_.top;
-                if (local < row.xBoundary.size() && caretHeight > 0 &&
-                    viewportCacheWidth_ > 0 && viewportCacheHeight_ > 0) {
-                    const std::uint64_t oldVisibleRows = std::max<std::uint64_t>(1U,
-                        static_cast<std::uint64_t>(viewportCacheHeight_ / caretHeight));
-                    const int caretX = row.drawOriginX + row.xBoundary[static_cast<std::size_t>(local)];
-                    caretWasVisibleInWrappedViewport = caretRow < oldVisibleRows &&
-                        caretX >= 0 && caretX + 2 <= viewportCacheWidth_;
-                }
-            }
-        }
+        // Preserve the last page or a deliberate scroll away from the caret.
+        const bool keepCaret = wordWrap_ && wrapped_.Visible(caretPosition_);
+        if (wordWrap_ && topWrapPosition_ && wrapped_.AtBottom()) topWrapPosition_ = wrapped_.ScrollOffset();
         InvalidateViewportCache();
         RefreshScrollBars();
-        if (caretWasVisibleInWrappedViewport) EnsureCaretVisible();
+        if (keepCaret) EnsureCaretVisible();
         UpdateCaret();
         NotifyStateChanged();
         return 0;
@@ -3842,11 +3533,31 @@ LRESULT LargeFileView::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         ScrollHorizontal(LOWORD(wParam), scroll.nTrackPos);
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        const int lines = std::max(1, static_cast<int>(std::abs(delta) / WHEEL_DELTA) * 3);
-        for (int index = 0; index < lines; ++index) {
-            ScrollVertical(delta > 0 ? SB_LINEUP : SB_LINEDOWN, 0);
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        const bool horizontal = message == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0;
+        if (horizontal && wordWrap_) return 0;
+        int& remainder = horizontal ? horizontalWheelRemainder_ : wheelRemainder_;
+        remainder += GET_WHEEL_DELTA_WPARAM(wParam);
+        const int steps = remainder / WHEEL_DELTA;
+        remainder %= WHEEL_DELTA;
+        if (steps == 0) return 0;
+        UINT setting = 3;
+        SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &setting, 0);
+        const bool byPage = setting == WHEEL_PAGESCROLL;
+        const int amount = std::min(4096, std::abs(steps) * (byPage
+            ? std::max(1, static_cast<int>(VisibleLineCount()) - 1)
+            : static_cast<int>(std::min(setting, 100U))));
+        if (amount == 0) return 0;
+        if (horizontal) {
+            const bool right = message == WM_MOUSEHWHEEL ? steps > 0 : steps < 0;
+            const int offset = ClampToInt(horizontalOffset_ + (right ? 8LL : -8LL) * amount);
+            ScrollHorizontal(SB_THUMBPOSITION, offset);
+        } else if (wordWrap_) {
+            ScrollWrapped(topWrapPosition_, steps > 0 ? -amount : amount);
+        } else {
+            const auto rows = static_cast<std::uint64_t>(amount);
+            SetTopLine(steps > 0 ? topLine_ - std::min(topLine_, rows) : SaturatingAdd(topLine_, rows));
         }
         return 0;
     }
@@ -3857,16 +3568,8 @@ LRESULT LargeFileView::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             SelectAll();
             return 0;
         }
-        if (control && wParam == 'C') {
-            std::wstring error;
-            if (!CopySelection(error)) ShowInputError(error);
-            return 0;
-        }
-        if (control && wParam == 'X') {
-            std::wstring error;
-            if (!CutSelection(error)) ShowInputError(error);
-            return 0;
-        }
+        if (control && wParam == 'C') { SendMessageW(window_, WM_COPY, 0, 0); return 0; }
+        if (control && wParam == 'X') { SendMessageW(window_, WM_CUT, 0, 0); return 0; }
         if (control && wParam == 'V') { SendMessageW(window_, WM_PASTE, 0, 0); return 0; }
         if (control && wParam == 'Z') {
             std::wstring error;
@@ -3926,20 +3629,11 @@ LRESULT LargeFileView::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             UpdateCaret();
         }
         return 0;
-    case WM_PASTE: {
-        std::wstring error;
-        if (OpenClipboard(window_)) {
-            HANDLE data = GetClipboardData(CF_UNICODETEXT);
-            const auto* clipboard = data == nullptr ? nullptr : static_cast<const wchar_t*>(GlobalLock(data));
-            if (clipboard != nullptr) {
-                if (!PasteText(clipboard, error)) ShowInputError(error);
-                GlobalUnlock(data);
-            }
-            CloseClipboard();
-        }
-        return 0;
-    }
-    case WM_CUT: { std::wstring error; CutSelection(error); return 0; }
+    // Keyboard shortcuts, the menu and the context menu must share the
+    // same bounded clipboard parser and the same failure handling.
+    case WM_COPY:  SendMessageW(parent_, WM_COMMAND, ID_EDIT_COPY, 0); return 0;
+    case WM_CUT:   SendMessageW(parent_, WM_COMMAND, ID_EDIT_CUT, 0); return 0;
+    case WM_PASTE: SendMessageW(parent_, WM_COMMAND, ID_EDIT_PASTE, 0); return 0;
     case WM_CLEAR: { std::wstring error; DeleteSelection(false, error); return 0; }
     case WM_UNDO: { std::wstring error; Undo(error); return 0; }
     case WM_TIMER:

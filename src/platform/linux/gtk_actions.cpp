@@ -250,7 +250,7 @@ const GActionEntry kActions[] = {
     {"spelling-replace-4", OnSpellingReplaceIndex, nullptr, nullptr, nullptr},
     {"spelling-ignore", OnSpellingIgnore, nullptr, nullptr, nullptr},
     {"spelling-add", OnSpellingAdd, nullptr, nullptr, nullptr},
-    {"word-wrap", nullptr, nullptr, "false", OnWordWrapChangeState},
+    {"word-wrap", nullptr, nullptr, "true", OnWordWrapChangeState},
     {"font", OnFont, nullptr, nullptr, nullptr},
     {"status-bar", nullptr, nullptr, "true", OnStatusBarChangeState},
     {"appearance-system", OnAppearanceSystem, nullptr, nullptr, nullptr},

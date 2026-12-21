@@ -1,4 +1,3 @@
-#include <gtk/gtk.h>
 #include <libspelling.h>
 
 #include <algorithm>
@@ -86,10 +85,7 @@ void PrintLanguageList(const std::vector<std::string>& languages)
 
 int main()
 {
-    if (gtk_init_check() == FALSE) {
-        std::cout << "GTK display initialization unavailable; continuing libspelling probe.\n";
-    }
-
+    // Dictionary checks work without opening a display or initialising GTK.
     spelling_init();
     SpellingProvider* provider = spelling_provider_get_default();
     if (provider == nullptr) {

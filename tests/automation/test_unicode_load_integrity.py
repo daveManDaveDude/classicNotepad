@@ -367,7 +367,7 @@ class UnicodeLoadIntegrityTests(unittest.TestCase):
                         self.assertFalse(response.get("ok", False), response)
                         self.assertEqual(snapshot(), before)
 
-    @unittest.skipUnless(automation_platform() == "windows", "Windows mapped-load validation")
+    @unittest.skipUnless(automation_platform() in ("windows", "linux"), "Mapped-load validation")
     def test_late_large_file_nul_failure_retains_the_previous_dirty_document(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
             root = Path(temp_root)

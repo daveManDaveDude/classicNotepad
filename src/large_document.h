@@ -70,6 +70,11 @@ public:
     bool AppendOriginalPieces(
         const std::vector<LargeDocumentOriginalPiece>& originalPieces,
         std::wstring& errorMessage);
+    // Accept contiguous, fully validated chunks directly from the streaming
+    // indexer. Offsets describe source text, independent of subsequent edits.
+    bool AppendIndexedPieces(const std::vector<LargeFilePieceSummary>& pieces,
+        std::uint64_t fileSize, std::uint64_t& nextByte, std::uint64_t& nextCharacter,
+        std::wstring& errorMessage);
     void Clear();
 
     std::uint64_t CharacterCount() const;

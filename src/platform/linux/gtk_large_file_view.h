@@ -1,7 +1,10 @@
 #pragma once
 
 #include "large_document.h"
+#include "encoding.h"
 #include "large_file_index.h"
+#include "large_file_wrap.h"
+#include "line_endings.h"
 #include "spelling.h"
 
 #include <gtk/gtk.h>
@@ -39,6 +42,15 @@ public:
         std::uint64_t caretLine = 0;
         std::uint64_t caretColumn = 0;
         std::uint64_t topLine = 0;
+        bool wordWrap = false;
+        std::uint64_t viewportStart = 0;
+        std::uint64_t viewportEnd = 0;
+        int visibleRows = 0;
+        int scrollPosition = 0;
+        int scrollMaximum = 0;
+        int scrollPage = 0;
+        std::uint64_t displayedCharacters = 0;
+        LineEndingAnalysis lineEndings{};
         std::uint64_t pieceCount = 0;
         std::uint64_t insertedBufferBytes = 0;
         std::uint64_t firstUsableMilliseconds = 0;
@@ -58,8 +70,12 @@ public:
     GtkWidget* Widget() const;
     GtkWidget* DrawingArea() const;
     const std::wstring& Path() const;
-    LargeFileEncoding Encoding() const;
+    TextEncoding Encoding() const;
+    void SetWordWrap(bool enabled);
+    void ScrollRows(int rows);
+    void ScrollTo(int position);
     State GetState() const;
+    bool WaitForIndex(std::wstring& errorMessage);
 
     void SetChangedCallback(std::function<void()> callback);
     void SetContextMenuCallback(std::function<void(double, double, std::uint64_t)> callback);
@@ -74,10 +90,12 @@ public:
     bool GetSelectedText(std::wstring& text, std::wstring& errorMessage) const;
     bool ReplaceSelection(const std::wstring& text, std::wstring& errorMessage);
     bool DeleteSelection(std::wstring& errorMessage);
+    bool Delete(bool backspace, std::wstring& errorMessage);
     bool Undo(std::wstring& errorMessage);
     void SelectAll();
     bool GoToLine(std::uint64_t oneBasedLine, std::wstring& errorMessage);
     bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool forward, std::wstring& errorMessage);
+    bool SelectionMatches(const std::wstring& text, bool matchCase, bool wholeWord, std::wstring& errorMessage);
     bool ReadRange(std::uint64_t start, std::uint64_t length, std::wstring& text, std::wstring& errorMessage) const;
     std::uint64_t ReplaceAll(const std::wstring& text, const std::wstring& replacement,
         bool matchCase, bool wholeWord, std::wstring& errorMessage);
@@ -92,23 +110,32 @@ private:
     static void DragBegin(GtkGestureDrag*, double x, double y, gpointer userData);
     static void DragUpdate(GtkGestureDrag*, double x, double y, gpointer userData);
     static void AdjustmentChanged(GtkAdjustment*, gpointer userData);
+    static gboolean Scroll(GtkEventControllerScroll*, double dx, double dy, gpointer userData);
+    static void Resize(GtkDrawingArea*, int width, int height, gpointer userData);
     static gboolean ProgressTick(gpointer userData);
 
     void IndexWorker();
     bool ConsumeChunk(std::uint64_t offset, std::size_t length, std::wstring& errorMessage);
-    bool AppendIndexedPieces(
-        const std::vector<std::uint64_t>& byteOffsets,
-        const std::vector<std::uint64_t>& characterOffsets,
-        std::uint64_t breaksBeforeBatch,
-        bool appendTail,
-        std::wstring& errorMessage);
-    bool AppendPiece(std::uint64_t endByte, std::uint64_t endCharacter, std::uint64_t totalBreaks, std::wstring& errorMessage);
+    bool AppendIndexedPieces(const std::vector<LargeFilePieceSummary>& pieces, std::wstring& errorMessage);
     bool CopyBytes(std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>& bytes) const;
-    wchar_t BoundaryCharacter(std::uint64_t offset) const;
+    struct DisplayRow {
+        std::uint64_t start;
+        std::wstring text;
+        int x;
+        bool continues;
+    };
+    int PageRows() const;
+    int ViewWidth() const;
+    void LayoutRows(int move = 0);
+    int RowForPosition(std::uint64_t position) const;
+    int CaretRow() const { return RowForPosition(caretPosition_); }
+    int PositionX(const DisplayRow& row, std::uint64_t position) const;
+    std::uint64_t PositionAtX(const DisplayRow& row, double x) const;
     void RefreshMetrics();
-    void RefreshAdjustments();
+    void RefreshAdjustments(int move = 0);
     void NotifyChanged();
-    void EnsureCaretVisible();
+    void EnsureCaretVisible(bool keepPreferredX = false);
+    void EnsurePositionVisible(std::uint64_t position);
     bool HitTest(double x, double y, std::uint64_t& position, std::wstring& errorMessage);
     void ShowContextMenu(double x, double y, std::uint64_t position);
     void ShowCaretContextMenu();
@@ -116,7 +143,7 @@ private:
     void MoveVertical(int lines, bool extend);
     void MoveLineEdge(bool end, bool document, bool extend);
     void Paint(cairo_t* cr, int width, int height);
-    bool CurrentLineRange(std::uint64_t& start, std::uint64_t& end, std::uint64_t& next, std::wstring& errorMessage) const;
+
 
     std::wstring path_;
     int fileDescriptor_ = -1;
@@ -135,15 +162,24 @@ private:
 
     std::wstring fontDescription_ = L"Monospace 11";
     bool darkMode_ = false;
+    bool wordWrap_ = true;
+    bool updatingScrollbars_ = false;
+    bool trailingCaret_ = false;
+    double wheelRemainder_ = 0;
+    LargeFileWrap wrapped_;
+    std::uint64_t topPosition_ = 0;
+    std::uint64_t topLine_ = 0;
+    PangoLayout* layout_ = nullptr;
+    std::vector<DisplayRow> rows_;
     int lineHeight_ = 20;
     int characterWidth_ = 9;
 
     mutable std::mutex documentMutex_;
     std::unique_ptr<LargeDocument> document_;
-    std::unique_ptr<LargeFileLineScanner> scanner_;
+    std::unique_ptr<LargeFilePieceBuilder> builder_;
+    LineEndingAnalysis lineEndings_{};
     std::uint64_t appendedByte_ = 0;
     std::uint64_t appendedCharacter_ = 0;
-    std::uint64_t appendedBreaks_ = 0;
     std::uint64_t scannedOffset_ = 0;
 
     std::thread indexThread_;
@@ -162,7 +198,7 @@ private:
     std::uint64_t selectionEnd_ = 0;
     std::uint64_t selectionAnchor_ = 0;
     std::uint64_t caretPosition_ = 0;
-    std::uint64_t preferredColumn_ = 0;
+    int preferredX_ = -1;
     bool dragging_ = false;
     double dragStartX_ = 0;
     double dragStartY_ = 0;

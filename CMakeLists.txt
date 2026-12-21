@@ -53,6 +53,8 @@ set(CLASSIC_NOTEPAD_SHARED_CORE_SOURCES
     src/large_file_index.h
     src/large_document.cpp
     src/large_document.h
+    src/large_file_wrap.cpp
+    src/large_file_wrap.h
     src/spelling.cpp
     src/spelling.h
     src/spell_text_utils.cpp
@@ -90,6 +92,12 @@ set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
 if(WIN32)
     set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
         ${CLASSIC_NOTEPAD_WINDOWS_PLATFORM_SOURCES}
+    )
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
+        src/platform/portable/ansi_encoding_portable.cpp
+        src/platform/linux/atomic_save.h
+        src/platform/linux/file_io_linux.cpp
     )
 endif()
 
@@ -411,6 +419,10 @@ if(MSVC)
 endif()
 
 add_test(NAME LargeTextSummaryTests COMMAND $<TARGET_FILE:LargeTextSummaryTests>)
+
+add_executable(LargeFileWrapTests tests/large_file_wrap_tests.cpp)
+target_link_libraries(LargeFileWrapTests PRIVATE ClassicNotepadCore)
+add_test(NAME LargeFileWrapTests COMMAND $<TARGET_FILE:LargeFileWrapTests>)
 
 add_executable(InsertedTextValidationTests
     tests/inserted_text_validation_tests.cpp

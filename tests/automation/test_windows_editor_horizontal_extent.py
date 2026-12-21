@@ -47,6 +47,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
         wide_row_start = sum(len(row) + 2 for row in rows[:wide_row_index])
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setFont", font="Arial 11")
             app.command("setText", text=text)
@@ -110,6 +111,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
         width_sample = "W" * 128
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setText", text=width_sample)
             sample = wait_for_width_index(app)
@@ -173,6 +175,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
 
     def test_local_typing_updates_only_affected_row_and_proportional_metrics(self):
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="dark")
             app.command("setFont", font="Arial 11")
             app.command("setText", text="i" * 800)
@@ -205,6 +208,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
         width_sample = "W" * 128
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setFont", font="Arial 11")
             app.command("setText", text=long_row)
@@ -242,6 +246,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
         long_row = "W" * 196000
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setFont", font="Arial 11")
             app.command("setText", text=long_row)
@@ -263,6 +268,7 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
         width_sample = "W" * 128
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setFont", font="Arial 11")
             app.command("setText", text=width_sample)

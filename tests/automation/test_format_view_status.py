@@ -122,7 +122,7 @@ def file_sha256(path):
 
 class FormatViewStatusTests(unittest.TestCase):
     @unittest.skipUnless(automation_platform() == "windows", "Win32 native wrap scroll behavior")
-    def test_native_word_wrap_recreation_resets_scroll_position(self):
+    def test_native_word_wrap_preserves_top_character(self):
         rows = [f"{row:03d} " + "x" * 200 for row in range(100)]
         source = "\r\n".join(rows)
         row_50_start = sum(len(row) + 2 for row in rows[:50])
@@ -151,8 +151,6 @@ class FormatViewStatusTests(unittest.TestCase):
                 self.assertEqual(before_windows[0]["start"], row_50_start, before_windows[:2])
                 self.assertTrue(before_windows[0]["text"].startswith("050 "), before_windows[:2])
 
-                # Native EDIT recreation retains document and selection state,
-                # but Windows resets its vertical scroll position during wrap.
                 app.command("invokeWordWrapMenuCommand")
                 after = snapshot()
                 after_windows = app.command("getEditorVisibleSpellWindows")["windows"]
@@ -160,8 +158,11 @@ class FormatViewStatusTests(unittest.TestCase):
                 self.assertTrue(menu["checked"], menu)
                 self.assertEqual(after, before)
                 self.assertTrue(after_windows)
-                self.assertLess(after_windows[0]["start"], row_50_start, after_windows[:2])
-                self.assertNotIn("050 ", after_windows[0]["text"], after_windows[:2])
+                self.assertEqual(after_windows[0]["start"], row_50_start, after_windows[:2])
+                self.assertTrue(after_windows[0]["text"].startswith("050 "), after_windows[:2])
+                app.command("invokeWordWrapMenuCommand")
+                self.assertEqual(app.command("getEditorVisibleSpellWindows")["windows"][0]["start"], row_50_start)
+                self.assertEqual(snapshot(), before)
 
     @unittest.skipUnless(automation_platform() == "windows", "Win32 Format menu interaction")
     def test_word_wrap_real_menu_keyboard_state_and_native_undo_contract(self):
@@ -171,6 +172,8 @@ class FormatViewStatusTests(unittest.TestCase):
 
             with visible_automation_window():
                 with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=20.0) as app:
+                    self.assertTrue(app.command("getWordWrapMenuState")["checked"])
+                    app.command("setWordWrap", enabled=False)
                     app.command("openFile", path=str(path))
                     app.command("setSelection", start=5, end=5)
                     app.command("insertText", text="!")
@@ -269,7 +272,9 @@ class FormatViewStatusTests(unittest.TestCase):
                         large = app.command("getLargeFileState")["largeFile"]
                     self.assertTrue(large["active"], large)
                     self.assertTrue(large["indexingComplete"], large)
-                    self.assertFalse(large["wordWrap"], large)
+                    self.assertTrue(large["wordWrap"], large)
+                    self.assertTrue(app.command("getWordWrapMenuState")["checked"])
+                    app.command("invokeWordWrapMenuCommand")
                     original_metadata = app.command("getDocumentMetadata")["metadata"]
 
                     menu = app.command("getWordWrapMenuState")
@@ -361,6 +366,8 @@ class FormatViewStatusTests(unittest.TestCase):
 
     def test_word_wrap_and_status_bar_toggles_preserve_text(self):
         with ClassicNotepadDriver(automation_binary(), automation_platform()) as app:
+            if automation_platform() in ("windows", "linux"):
+                self.assertTrue(app.command("getWordWrap")["enabled"])
             app.command("setText", text="a long line that should remain unchanged")
 
             app.command("setWordWrap", enabled=True)

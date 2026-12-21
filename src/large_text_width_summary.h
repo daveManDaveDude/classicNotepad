@@ -21,6 +21,12 @@ void AppendLargeTextWidthCharacter(
     bool& prefixOpen,
     wchar_t character) noexcept;
 
+// Advance over ordinary columns without a tab or a line ending.
+void AppendLargeTextWidthRun(
+    LargeFileWidthSummary& summary,
+    bool prefixOpen,
+    std::uint64_t count) noexcept;
+
 LargeFileWidthSummary CombineLargeTextWidthSummaries(
     const LargeFileWidthSummary& left,
     const LargeFileWidthSummary& right) noexcept;

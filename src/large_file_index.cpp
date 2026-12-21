@@ -62,6 +62,30 @@ bool LargeFilePieceBuilder::Consume(
             valid_ = false;
             return false;
         }
+        // The first printable byte has already settled any pending CR and
+        // started this piece. Count a run of ordinary UTF-8 ASCII columns
+        // together, stopping before controls, multibyte text or a piece edge.
+        if (encoding_ == LargeFileEncoding::Utf8 && bytes[index] >= 0x20 && bytes[index] < 0x7f &&
+            pieceByteLength_ != 0) {
+            const auto room = std::min(maximumPieceBytes_ - pieceByteLength_,
+                                       maximumPieceCharacters_ - pieceCharacterLength_);
+            const auto end = index + std::min<std::size_t>(size - index - 1, static_cast<std::size_t>(room));
+            const auto first = index;
+            while (index < end && bytes[index + 1] >= 0x20 && bytes[index + 1] < 0x7f) ++index;
+            const auto extra = index - first;
+            if (!extra) continue;
+            pieceByteLength_ += extra;
+            pieceCharacterLength_ += extra;
+            pieceDisplayedCharacterCount_ += extra;
+            characterCount_ += extra;
+            safeOffset_ += extra;
+            pieceLastCharacter_ = piecePreviousCodeUnit_ = bytes[index];
+            AppendLargeTextWidthRun(pieceWidthSummary_, pieceWidthPrefixOpen_, extra);
+            if (extra == room && !FlushPiece(completedPieces)) {
+                valid_ = false;
+                return false;
+            }
+        }
     }
     nextOffset_ = fileOffset + static_cast<std::uint64_t>(size);
     return true;
@@ -199,6 +223,18 @@ bool LargeFilePieceBuilder::FeedScalar(
 
 void LargeFilePieceBuilder::FeedCodeUnit(wchar_t character)
 {
+    // File-wide counts span both piece and input chunk boundaries. Count a
+    // CR immediately, then reclassify it if the next unit completes CRLF.
+    if (character == L'\r') ++crCount_;
+    if (character == L'\n') {
+        if (previousWasCr_) {
+            --crCount_;
+            ++crlfCount_;
+        } else {
+            ++lfCount_;
+        }
+    }
+    previousWasCr_ = character == L'\r';
     ++pieceDisplayedCharacterCount_;
     if (pieceHasPreviousCodeUnit_ &&
         ((piecePreviousCodeUnit_ == L'\r' && character == L'\n') ||

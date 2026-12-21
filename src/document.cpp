@@ -7,6 +7,21 @@
 #include <utility>
 #include <vector>
 
+bool Document::StagedLoad::NeedsLongLineEditor() const
+{
+    // Even a small file can contain a paragraph that makes a native wrapped
+    // control spend seconds laying out one line. The staged text uses CRLF.
+    // ANSI must stay with the ordinary editor to preserve its encoding.
+    constexpr std::size_t threshold = 128U * 1024U;
+    if (encoding == TextEncoding::Ansi || editorText.size() < threshold) return false;
+    std::size_t length = 0;
+    for (const auto ch : editorText) {
+        if (ch == L'\r' || ch == L'\n') length = 0;
+        else if (++length == threshold) return true;
+    }
+    return false;
+}
+
 bool Document::Load(const std::wstring& path, std::wstring& editorText, std::wstring& errorMessage)
 {
     StagedLoad staged;

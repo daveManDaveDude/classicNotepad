@@ -1385,6 +1385,55 @@ class LargeFileModeTests(unittest.TestCase):
                     os.environ["CLASSIC_NOTEPAD_AUTOMATION_VISIBLE"] = previous_visible
 
     @unittest.skipUnless(automation_platform() == "linux", "Linux GTK large-file mode")
+    def test_linux_large_cut_and_save_preserve_text_encoding_and_permissions(self):
+        cases = (
+            ("utf-8", b"\xef\xbb\xbf", "\n", "UTF-8 with BOM", "Unix (LF)"),
+            ("utf-16-le", b"\xff\xfe", "\r", "UTF-16 LE", "Macintosh (CR)"),
+        )
+        for codec, bom, newline, encoding, style in cases:
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "long – Cymru.txt"
+                prefix = "land😀" + newline
+                tail = newline + "end"
+                block = b"A" * (1024 * 1024) if codec == "utf-8" else b"A\x00" * (512 * 1024)
+                with path.open("wb") as dest:
+                    dest.write(bom + prefix.encode(codec))
+                    for _ in range(48):
+                        dest.write(block)
+                    dest.write(tail.encode(codec))
+                path.chmod(0o640)
+                with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=60) as app:
+                    app.command("openFile", path=str(path))
+                    app.command("selectAll")
+                    original = app.command("getLargeFileState")["largeFile"]
+                    self.assertTrue(original["indexingComplete"])
+                    self.assertEqual(original["selectionEnd"], original["characterCount"])
+                    self.assertFalse(app.try_command("cut")["ok"])
+                    unchanged = app.command("getLargeFileState")["largeFile"]
+                    self.assertFalse(unchanged["modified"])
+                    self.assertEqual(unchanged["characterCount"], original["characterCount"])
+                    metadata = app.command("getDocumentMetadata")["metadata"]
+                    self.assertEqual(metadata["encoding"], encoding)
+                    self.assertEqual(metadata["saveLineEnding"], style)
+                    app.command("setSelection", start=0, end=4)
+                    app.command("cut")
+                    self.assertEqual(app.command("getLargeFileTextRange", start=0, length=2)["text"], "😀")
+                    app.command("paste")
+                    app.command("insertText", text="!\r\n")
+                    self.assertFalse(app.try_command("saveAs", path=folder)["ok"])
+                    self.assertTrue(app.command("getLargeFileState")["largeFile"]["modified"])
+                    app.command("save")
+                    self.assertFalse(app.command("getLargeFileState")["largeFile"]["modified"])
+                expected = bom + ("land!" + newline + "😀" + newline).encode(codec)
+                with path.open("rb") as saved:
+                    self.assertEqual(saved.read(len(expected)), expected)
+                    for _ in range(48):
+                        self.assertTrue(saved.read(len(block)) == block)
+                    self.assertEqual(saved.read(), tail.encode(codec))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    @unittest.skipUnless(automation_platform() == "linux", "Linux GTK large-file mode")
     def test_linux_large_file_mode_opens_edits_undoes_and_stream_saves(self):
         line = b"linux-large-file-test".ljust(126, b".") + b"\r\n"
         size = (48 * 1024 * 1024) + 1024
@@ -1649,6 +1698,7 @@ class LargeFileModeTests(unittest.TestCase):
                 output.write(line * remaining)
 
             with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=10.0) as app:
+                app.command("setWordWrap", enabled=False)
                 app.command("openFile", path=str(path))
                 state = app.command("getLargeFileState")["largeFile"]
                 deadline = time.monotonic() + 30.0
@@ -1779,6 +1829,151 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertEqual(bottom_after_resize["topLine"], bottom_after_resize["maximumTopLine"])
                 assert_scroll_info(bottom_after_resize)
 
+    @unittest.skipUnless(automation_platform() in ("windows", "linux"), "Windows and Linux mapped editors")
+    def test_long_line_below_size_threshold_opens_edits_and_returns_to_native(self):
+        with tempfile.TemporaryDirectory(dir=automation_temp_root()) as folder:
+            source = Path(folder) / "long.txt"
+            saved = Path(folder) / "edited.txt"
+            note = Path(folder) / "note.txt"
+            contents = b"header\n" + b"x" * (2 * 1024 * 1024)
+            source.write_bytes(contents + b"end")
+            note.write_bytes(b"one\ntwo\n")
+            sink = Path(folder) / "print.txt"
+            with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=15) as app:
+                app.command("openFile", path=str(note))
+                app.command("openFile", path=str(source))
+                # Jump immediately, including while the remaining text is being indexed.
+                app.command("setSelection", start=len(contents), end=len(contents) + 3)
+                state = app.command("getLargeFileState")["largeFile"]
+                self.assertTrue(state["active"])
+                self.assertTrue(state["indexingComplete"])
+                self.assertTrue(state["wordWrap"])
+                self.assertEqual(state["selectionEnd"], len(contents) + 3)
+                self.assertFalse(app.try_command("printToTestSink", path=str(sink))["ok"])
+                self.assertFalse(sink.exists())
+                self.assertFalse(app.command("replace", text="end", replacement="wrong",
+                                             matchCase=True, wholeWord=True)["replaced"])
+                self.assertTrue(app.command("replace", text="END", replacement="tail",
+                                            matchCase=False, wholeWord=False)["replaced"])
+                app.command("saveAs", path=str(saved))
+                self.assertEqual(saved.stat().st_size, len(contents) + 4)
+                self.assertTrue(saved.read_bytes() == contents + b"tail")
+                self.assertTrue(source.read_bytes() == contents + b"end")
+                app.command("openFile", path=str(note))
+                self.assertFalse(app.command("getLargeFileState")["largeFile"]["active"])
+                self.assertTrue(app.command("getWordWrap")["enabled"])
+                self.assertEqual(app.command("getText")["text"], "one\r\ntwo\r\n")
+                app.command("printToTestSink", path=str(sink))
+                self.assertTrue(sink.exists())
+
+    @unittest.skipUnless(automation_platform() in ("windows", "linux"), "Windows and Linux mapped editors")
+    def test_wrapped_four_huge_coordinate_lines_scroll_and_edit_in_place(self):
+        mib = 1024 * 1024
+        sizes = (67, 46, 28, 9)
+        coordinates = b"-5.013492 51.153201, -4.923344 51.23456, -3.222234 51.11243, " * 16384
+        marker = b"deep-marker"
+        deep = 34 * mib
+        second = sizes[0] * mib
+        length = sum(sizes) * mib
+        windows = automation_platform() == "windows"
+
+        with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
+            path = Path(temp_root) / "coordinates.txt"
+            with path.open("wb") as output:
+                for i, size in enumerate(sizes):
+                    suffix = b"))\r\n" if i < 3 else b"))"
+                    remaining = size * mib - len(suffix)
+                    while remaining:
+                        remaining -= output.write(coordinates[:remaining])
+                    output.write(suffix)
+                output.seek(deep)
+                output.write(marker)
+
+            with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=60.0) as app:
+                self.assertTrue(app.command("getWordWrap")["enabled"])
+                app.command("openFile", path=str(path))
+
+                def state():
+                    return app.command("getLargeFileState")["largeFile"]
+
+                def viewport():
+                    current = state()
+                    if windows:
+                        rows = app.command("getLargeFileVisibleWindows")["windows"]
+                        self.assertTrue(rows)
+                        end = rows[-1]["start"] + utf16_units(rows[-1]["text"])
+                    else:
+                        end = current["viewportEnd"]
+                    return current["viewportLastSegmentStart"], end
+
+                def scroll(command, track=0):
+                    app.command("sendLargeFileVerticalScroll", scrollCommand=command, trackPosition=track)
+                    return viewport()
+
+                deadline = time.monotonic() + 60
+                while not state()["indexingComplete"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                initial = state()
+                self.assertTrue(initial["indexingComplete"])
+                self.assertTrue(initial["encodingValid"])
+                self.assertTrue(initial["wordWrap"])
+                self.assertEqual(initial["totalLines" if windows else "lineCount"], 4)
+                self.assertEqual(initial["characterCount"], length)
+                self.assertEqual(viewport()[0], 0)
+
+                # The first physical line alone spans hundreds of thousands of screens.
+                app.command("setSelection", start=deep, end=deep)
+                start, end = viewport()
+                self.assertLessEqual(start, deep)
+                self.assertGreaterEqual(end, deep)
+                self.assertGreater(start, deep - 65536)
+                expected_position = f"Ln 1, Col {deep + 1:,}"
+                until = time.monotonic() + 3
+                while True:
+                    parts = app.command("getStatusText")["statusText"].split(" | ")
+                    if parts[0] == expected_position or time.monotonic() > until:
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(parts[0], expected_position)
+                self.assertIn("characters", parts[1])
+                self.assertEqual(parts[2:], ["Windows (CRLF)", "UTF-8"])
+                self.assertGreater(scroll(1)[0], start)
+                self.assertEqual(scroll(0), (start, end))
+                self.assertGreater(scroll(3)[0], start)
+                self.assertEqual(scroll(2), (start, end))
+
+                maximum = initial["verticalScrollRangeMaximum"] + 1 - initial["verticalScrollPage"]
+                self.assertGreater(maximum, 0)
+                thumb = scroll(5, maximum // 3)[0]
+                self.assertLess(abs(thumb - length // 3), 65536)
+                self.assertEqual(state()["topLine"], 0)
+                # Toggling wrap while reading away from the caret must not
+                # send the viewport back to the caret or the start of the line.
+                for enabled in (False, True):
+                    app.command("setWordWrap", enabled=enabled)
+                    self.assertLess(abs(viewport()[0] - thumb), 65536)
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": deep, "end": deep})
+                self.assertEqual(scroll(5, second)[0], second)
+                prior = scroll(0)[0]
+                self.assertLess(prior, second)
+                self.assertGreater(prior, second - 65536)
+                self.assertEqual(scroll(1)[0], second)
+                self.assertEqual(scroll(7)[1], length)
+                self.assertEqual(state()["verticalScrollPosition"], maximum)
+                self.assertEqual(scroll(6)[0], 0)
+
+                read = "getLargeFileRange" if windows else "getLargeFileTextRange"
+                app.command("setSelection", start=0, end=second)
+                self.assertFalse(app.try_command("cut")["ok"])
+                self.assertFalse(state()["modified"])
+                app.command("setSelection", start=deep, end=deep + len(marker))
+                app.command("insertText", text="changed")
+                self.assertEqual(app.command(read, start=deep, length=7)["text"], "changed")
+                app.command("undo")
+                self.assertEqual(app.command(read, start=deep, length=len(marker))["text"], marker.decode())
+                self.assertEqual(state()["characterCount"], length)
+                self.assertFalse(state()["modified"])
+
     @unittest.skipUnless(automation_platform() == "windows", "wrapped continuation scrolling is Windows-only")
     def test_wrapped_page_down_reaches_final_logical_row_and_survives_layout_changes(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
@@ -1802,10 +1997,9 @@ class LargeFileModeTests(unittest.TestCase):
                 app.command("insertText", text=wrapped_text)
                 self.assertEqual(app.command("getLargeFileState")["largeFile"]["totalLines"], 2)
                 app.command("setSelection", start=0, end=0)
-                app.command("invokeWordWrapMenuCommand")
-                # The real Format command performs normal window layout, so
-                # apply the test viewport after the command before measuring
-                # wrapped continuation paging.
+                self.assertTrue(app.command("getLargeFileState")["largeFile"]["wordWrap"])
+                # First fit both lines, then make scrollbars necessary again.
+                app.command("resizeLargeFileViewport", width=2000, height=700)
                 small_view = app.command("resizeLargeFileViewport", width=400, height=120)["largeFile"]
                 self.assertEqual(small_view["viewportWidth"], 400, small_view)
                 self.assertEqual(small_view["viewportHeight"], 120, small_view)
@@ -1825,6 +2019,8 @@ class LargeFileModeTests(unittest.TestCase):
                 for _ in range(8):
                     app.command("sendLargeFileVerticalScroll", scrollCommand=3)  # SB_PAGEDOWN
                     anchors.append(current_wrap_anchor())
+                    self.assertEqual(anchors[-1][2]["viewportWidth"], 400)
+                    self.assertEqual(anchors[-1][2]["viewportHeight"], 120)
 
                 anchor_starts = [start for _, start, _ in anchors]
                 anchor_lines = [line for line, _, _ in anchors]
@@ -1841,20 +2037,22 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertEqual(final_line, 1, anchors)
                 self.assertGreaterEqual(final_start, line_starts[1], anchors)
 
+                def assert_last_page_filled():
+                    rows = app.command("getLargeFileVisibleWindows")["windows"]
+                    current = app.command("getLargeFileState")["largeFile"]
+                    self.assertEqual(len(rows), current["visibleLineCount"])
+                    self.assertEqual(rows[-1]["start"] + len(rows[-1]["text"]), len(wrapped_text))
+                    self.assertEqual(current["verticalScrollPosition"],
+                                     current["verticalScrollRangeMaximum"] + 1 - current["verticalScrollPage"])
+
+                # A taller viewport can show the end of line one above line two.
+                app.command("sendLargeFileVerticalScroll", scrollCommand=7)
+                assert_last_page_filled()
                 app.command("setFont", font="Consolas 16")
-                app.command("getLargeFileVisibleWindows")
-                after_font = app.command("getLargeFileState")["largeFile"]
-                self.assertEqual(after_font["topLine"], 1, after_font)
-                self.assertGreaterEqual(
-                    app.command("getLargeFileVisibleWindows")["windows"][0]["start"],
-                    line_starts[1],
-                )
+                assert_last_page_filled()
                 app.command("resizeLargeFileViewport", width=360, height=140)
-                resized_windows = app.command("getLargeFileVisibleWindows")["windows"]
-                after_resize = app.command("getLargeFileState")["largeFile"]
-                self.assertEqual(after_resize["topLine"], 1, after_resize)
-                self.assertTrue(resized_windows)
-                self.assertGreaterEqual(resized_windows[0]["start"], line_starts[1])
+                assert_last_page_filled()
+                self.assertEqual(app.command("getLargeFileState")["largeFile"]["topLine"], 1)
 
     @unittest.skipUnless(automation_platform() == "windows", "large-file mode is Windows-only")
     def test_large_file_mode_is_editable_and_stream_saved(self):
@@ -1883,6 +2081,7 @@ class LargeFileModeTests(unittest.TestCase):
             saved_path = Path(temp_root) / "large-file-mode-saved.txt"
 
             with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=10.0) as app:
+                app.command("setWordWrap", enabled=False)
                 started = time.perf_counter()
                 app.command("openFile", path=str(path))
                 open_elapsed = time.perf_counter() - started
@@ -1979,6 +2178,11 @@ class LargeFileModeTests(unittest.TestCase):
                 app.command("setSelection", start=0, end=len(multiline))
                 app.command("sendLargeFileKey", key=0x43, control=True)  # Ctrl+C via the control.
                 app.command("sendLargeFileKey", key=0x5A, control=True)  # Remove staging insertion.
+                app.command("setSelection", start=0, end=0)
+                app.command("sendLargeFileKey", key=0x58, control=True)  # Empty Ctrl+X keeps the copy.
+                app.command("paste")  # Command and keyboard share the process-local clipboard.
+                self.assertEqual(app.command("getLargeFileRange", start=0, length=len(multiline))["text"], multiline)
+                app.command("undo")
                 app.command("setSelection", start=0, end=0)
                 app.command("sendLargeFileKey", key=0x56, control=True)  # Ctrl+V through WM_PASTE.
                 self.assertEqual(
@@ -2195,6 +2399,7 @@ class LargeFileModeTests(unittest.TestCase):
                     remaining_second -= count
 
             with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=180.0) as app:
+                app.command("setWordWrap", enabled=False)
                 def open_and_wait(path: Path):
                     app.command("openFile", path=str(path))
                     deadline = time.monotonic() + 150.0
@@ -2280,6 +2485,14 @@ class LargeFileModeTests(unittest.TestCase):
                 # Resize, font, theme, and wrap transitions rebuild the mapping.
                 old_width = large_state["viewportWidth"]
                 old_height = large_state["viewportHeight"]
+                # At the right edge the anchor is on the far right of the window.
+                # The left margin must remain painted and clickable on a wide monitor.
+                app.command("resizeLargeFileViewport", width=3000, height=old_height)
+                app.command("sendLargeFileHorizontalScroll", scrollCommand=7)
+                wide = app.command("sendLargeFileClick", x=60, y=8)["largeFile"]
+                self.assertLessEqual(abs(wide["caretRectangle"]["left"] - 60), 20)
+                self.assertGreater(wide["caret"], 75 * 1024 * 1024)
+                self.assertLess(wide["viewportLastBuildDecodedCharacters"], 8192)
                 before_resize = app.command("getLargeFileState")["largeFile"]["viewportCacheRebuilds"]
                 app.command("resizeLargeFileViewport", width=max(320, old_width - 120),
                     height=max(240, old_height - 80))
@@ -2453,6 +2666,8 @@ class LargeFileModeTests(unittest.TestCase):
                 # has to reach and map the actual tail without measuring the
                 # skipped prefix.
                 open_and_wait(tab_heavy)
+                # A single display window expands beyond 8,192 glyphs.
+                app.command("resizeLargeFileViewport", width=3000, height=old_height)
                 app.command("sendLargeFileHorizontalScroll", scrollCommand=7)
                 tab_windows = app.command("getLargeFileVisibleWindows")["windows"]
                 self.assertEqual(len(tab_windows), 1)
@@ -2546,6 +2761,7 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertEqual(state["fileSize"], prefix_bytes + len(suffix.encode("utf-8")))
 
                 app.command("setFont", font="Consolas 11")
+                app.command("setWordWrap", enabled=False)
                 app.command("setSelection", start=expected_units, end=expected_units)
                 app.command("invokeWordWrapMenuCommand")
                 before = app.command("getLargeFileState")["largeFile"]

@@ -227,6 +227,42 @@ class FileWorkflowTests(unittest.TestCase):
                 app.command("save")
                 self.assertEqual(path.read_bytes(), b"")
 
+    @unittest.skipUnless(automation_platform() == "linux", "POSIX file replacement and UTF-8 paths")
+    def test_linux_safe_save_preserves_files_and_permissions(self):
+        # Use a native filesystem for POSIX permissions and symlinks under WSL.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "Cymru – 日本語.txt"
+            path.write_bytes(b"previous\ntext")
+            path.chmod(0o640)
+            link = root / "linked.txt"
+            link.symlink_to(path.name)
+            directory = root / "empty"
+            directory.mkdir()
+            locked = root / "read-only.txt"
+            locked.write_bytes(b"keep")
+            locked.chmod(0o444)
+            original_names = set(root.iterdir())
+            with ClassicNotepadDriver(automation_binary(), automation_platform()) as app:
+                app.command("openFile", path=str(link))
+                self.assertEqual(app.command("getText")["text"], "previous\r\ntext")
+                app.command("setText", text="edited\r\ncafé")
+                for target in (directory, locked):
+                    self.assertFalse(app.try_command("saveAs", path=str(target))["ok"])
+                    self.assertTrue(directory.is_dir())
+                    self.assertEqual(locked.read_bytes(), b"keep")
+                    self.assertEqual(path.read_bytes(), b"previous\ntext")
+                    self.assertTrue(app.command("isModified")["modified"])
+                    self.assertEqual(app.command("getDocumentMetadata")["metadata"]["path"], str(link))
+                    self.assertEqual(set(root.iterdir()), original_names)
+                app.command("save")
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(path.read_bytes(), "edited\ncafé".encode())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertEqual(set(root.iterdir()), original_names)
+                app.command("openFile", path=str(path))
+                self.assertEqual(app.command("getText")["text"], "edited\r\ncafé")
+
     def test_new_type_save_as_save_and_open(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
             temp_path = Path(temp_root)

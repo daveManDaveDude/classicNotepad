@@ -259,8 +259,7 @@ public:
     void AutomationSetSelection(DWORD selectionStart, DWORD selectionEnd);
     void AutomationSelectAll();
     void AutomationUndo();
-    void AutomationCut();
-    void AutomationCopy();
+    bool AutomationCopyOrCut(bool cut, std::wstring& errorMessage);
     void AutomationPaste();
     void AutomationDeleteSelection();
     void AutomationPressInsert();
@@ -464,6 +463,8 @@ private:
     std::wstring GetStatusCharacterCountLabel() const;
     void UpdateStatusBarSizeGripStyle();
     void UpdateScrollBars();
+    void UpdateLargeFileScrollBars(bool resize);
+    void RefreshScrollBarThumbs(bool verticalVisible, bool horizontalVisible);
     void InvalidateWidestLineCache();
     int GetEditorLineHeight() const;
     int GetVisibleEditorLineCount(int lineMargin) const;
@@ -676,7 +677,7 @@ private:
     std::array<wchar_t, 512> replaceBuffer_ {};
     std::vector<std::unique_ptr<OwnerDrawMenuItem>> mainOwnerDrawMenuItems_;
     DWORD findFlags_ = FR_DOWN;
-    bool wordWrap_ = false;
+    bool wordWrap_ = true;
     bool statusBarVisible_ = true;
     bool verticalScrollBarVisible_ = true;
     bool horizontalScrollBarVisible_ = true;
@@ -709,6 +710,7 @@ private:
     std::vector<classic_notepad::windows::IgnoredSpellingOccurrence> ignoredSpellingOccurrences_;
     UINT_PTR spellCheckTimerId_ = 0;
     std::wstring automationPasteText_;
+    std::wstring automationClipboard_;
     bool automationPasteTextActive_ = false;
     std::wstring automationPasteFaultStage_;
     std::wstring automationPasteLastOutcome_;

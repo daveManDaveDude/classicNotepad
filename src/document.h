@@ -12,6 +12,7 @@ public:
     using LineEndingStyle = classic_notepad::LineEndingStyle;
 
     struct StagedLoad {
+        bool NeedsLongLineEditor() const;
         std::wstring path;
         std::wstring editorText;
         TextEncoding encoding = TextEncoding::Utf8NoBom;

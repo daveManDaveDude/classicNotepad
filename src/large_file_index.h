@@ -8,7 +8,7 @@
 
 namespace classic_notepad {
 
-// The only encodings accepted by the streaming Windows large-file viewer.
+// Encodings accepted by the streaming large-file editors.
 // UTF-8 includes plain ASCII and optional UTF-8 BOMs.
 enum class LargeFileEncoding {
     Utf8,
@@ -56,6 +56,9 @@ public:
     std::uint64_t NextOffset() const;
     std::uint64_t SafeOffset() const;
     std::uint64_t CharacterCount() const;
+    std::uint64_t CrlfCount() const { return crlfCount_; }
+    std::uint64_t LfCount() const { return lfCount_; }
+    std::uint64_t CrCount() const { return crCount_; }
 
 private:
     bool FeedUtf8Byte(std::uint8_t byte, std::uint64_t byteOffset,
@@ -74,6 +77,10 @@ private:
     std::uint64_t maximumPieceBytes_;
     std::uint64_t maximumPieceCharacters_;
     std::uint64_t characterCount_ = 0;
+    std::uint64_t crlfCount_ = 0;
+    std::uint64_t lfCount_ = 0;
+    std::uint64_t crCount_ = 0;
+    bool previousWasCr_ = false;
     bool valid_ = true;
     bool finished_ = false;
 
