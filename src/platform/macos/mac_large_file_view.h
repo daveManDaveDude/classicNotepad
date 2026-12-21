@@ -2,7 +2,7 @@
 
 #import <AppKit/AppKit.h>
 
-#include "large_file_index.h"
+#include "document.h"
 
 #include <cstdint>
 #include <string>
@@ -18,12 +18,19 @@
 // The macOS target is intentionally built without ARC. The owning app delegate
 // retains the view, so this back-reference must remain non-retaining.
 @property(nonatomic, assign) id<MacLargeFileViewDelegate> changeDelegate;
+@property(nonatomic, assign) BOOL spellingEnabled;
 
++ (BOOL)operationInProgress;
 + (BOOL)shouldUseForPath:(const std::wstring&)path size:(std::uint64_t&)size error:(std::wstring&)errorMessage;
 - (BOOL)openPath:(const std::wstring&)path error:(std::wstring&)errorMessage;
 - (void)closeDocument;
 - (const std::wstring&)documentPath;
-- (classic_notepad::LargeFileEncoding)largeEncoding;
+- (const Document::StagedLargeLoad&)metadata;
+- (std::uint64_t)displayedCharacterCount;
+- (BOOL)canUndo;
+- (BOOL)selectionMatches:(const std::wstring&)needle matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord;
+- (void)deleteForward:(id)sender;
+- (void)deleteBackward:(id)sender;
 - (BOOL)isModified;
 - (BOOL)isIndexingComplete;
 - (BOOL)isEncodingValid;
@@ -37,7 +44,7 @@
 - (std::uint64_t)insertedBufferBytes;
 - (std::uint64_t)firstUsableMilliseconds;
 - (std::uint64_t)firstViewportPaintMilliseconds;
-- (void)markFirstViewportPresented;
+- (void)markFirstUsable;
 - (std::uint64_t)fullIndexMilliseconds;
 - (std::uint64_t)caretPosition;
 - (std::uint64_t)selectionStart;

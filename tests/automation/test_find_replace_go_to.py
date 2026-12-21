@@ -70,11 +70,11 @@ class FindReplaceGoToTests(unittest.TestCase):
             self.assertIn("Line number must be between 1 and 3.", response["error"])
             self.assertEqual(app.command("getSelection")["selection"], {"start": 5, "end": 5})
 
-    @unittest.skipUnless(automation_platform() == "windows", "Windows native logical line coordinates")
+    @unittest.skipUnless(automation_platform() in ("windows", "macos"), "Windows and macOS editor behavior")
     def test_wrapped_native_status_and_go_to_use_logical_lines(self):
         first_line = "abcdefghij" * 600
         text = first_line + "\r\nsecond\r\nlast"
-        with ClassicNotepadDriver(automation_binary(), "windows") as app:
+        with ClassicNotepadDriver(automation_binary(), automation_platform()) as app:
             app.command("setText", text=text)
             app.command("setWordWrap", enabled=True)
             app.command("setSelection", start=5000, end=5000)

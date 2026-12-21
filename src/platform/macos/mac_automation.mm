@@ -1,6 +1,7 @@
 #include "mac_automation.h"
 
 #include "appearance.h"
+#include "mac_text.h"
 
 #include <algorithm>
 #include <charconv>
@@ -278,7 +279,14 @@ private:
                 if (!codeUnit.has_value()) {
                     return false;
                 }
-                value.push_back(static_cast<wchar_t>(*codeUnit));
+                // JSON escapes are UTF-16. Keep paths and other non-editor
+                // strings in the same scalar form as literal UTF-8 input.
+                if (*codeUnit >= 0xDC00 && *codeUnit <= 0xDFFF && !value.empty() &&
+                    value.back() >= 0xD800 && value.back() <= 0xDBFF) {
+                    value.back() = 0x10000 + ((value.back() - 0xD800) << 10) + *codeUnit - 0xDC00;
+                } else {
+                    value.push_back(static_cast<wchar_t>(*codeUnit));
+                }
                 position_ += 4U;
                 break;
             }
@@ -422,6 +430,10 @@ bool RequireString(const JsonObject& object, const std::string& key, std::wstrin
     const std::optional<std::wstring> stringValue = GetString(object, key);
     if (!stringValue.has_value()) {
         error = L"Missing string field: " + WideFromUtf8(key);
+        return false;
+    }
+    if (!ValidEditorText(*stringValue)) {
+        error = L"Invalid Unicode or embedded NUL in " + WideFromUtf8(key);
         return false;
     }
     value = *stringValue;
@@ -622,28 +634,6 @@ std::string BuildSpellingErrorsArray(const std::vector<MacAutomationSpellingIssu
     return output.str();
 }
 
-std::size_t ClampSelectionValue(long long value)
-{
-    return value <= 0 ? 0U : static_cast<std::size_t>(value);
-}
-
-std::wstring SelectedText(MacAutomationHost& host)
-{
-    const MacAutomationSelection selection = host.GetSelection();
-    if (selection.end <= selection.start) {
-        return {};
-    }
-    if(host.GetLargeFileState().active) {
-        std::wstring text,error;
-        if(!host.GetLargeFileRange(selection.start,selection.end-selection.start,text,error))return{};
-        return text;
-    }
-    const std::wstring text = host.GetText();
-    const std::size_t start = std::min(selection.start, text.size());
-    const std::size_t end = std::min(selection.end, text.size());
-    return start < end ? text.substr(start, end - start) : std::wstring();
-}
-
 std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, const JsonObject& request, bool& shouldClose)
 {
     const long long id = GetNumber(request, "id").value_or(0);
@@ -720,10 +710,14 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         if (!RequireString(request, "text", text, errorMessage)) {
             return BuildErrorResponse(id, errorMessage);
         }
+        if (host.GetLargeFileState().active)
+            return BuildErrorResponse(id, L"setText is unavailable in large-file mode.");
         host.SetText(text);
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"getText") {
+        if (host.GetLargeFileState().active)
+            return BuildErrorResponse(id, L"Use getLargeFileRange for bounded large-file reads.");
         ResponseWriter response(id, true);
         response.AddString("text", host.GetText());
         return response.Finish();
@@ -733,7 +727,7 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         if (!RequireString(request, "text", text, errorMessage)) {
             return BuildErrorResponse(id, errorMessage);
         }
-        host.InsertText(text);
+        if (!host.InsertText(text)) return BuildErrorResponse(id, L"The text could not be inserted.");
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"getTitle") {
@@ -767,7 +761,8 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         if (!RequireNumber(request, "start", start, errorMessage) || !RequireNumber(request, "end", end, errorMessage)) {
             return BuildErrorResponse(id, errorMessage);
         }
-        host.SetSelection(ClampSelectionValue(start), ClampSelectionValue(end));
+        if (start < 0 || end < 0 || !host.SetSelection(start, end))
+            return BuildErrorResponse(id, L"Selection must use valid UTF-16 boundaries.");
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"selectAll") {
@@ -778,25 +773,28 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         host.Undo();
         return ResponseWriter(id, true).Finish();
     }
-    if (name == L"copy") {
-        testClipboard = SelectedText(host);
-        return ResponseWriter(id, true).Finish();
-    }
-    if (name == L"cut") {
-        testClipboard = SelectedText(host);
-        host.DeleteSelection();
+    if (name == L"copy" || name == L"cut") {
+        std::wstring selected;
+        if (!host.SelectedText(selected, errorMessage)) return BuildErrorResponse(id, errorMessage);
+        if (!selected.empty()) {
+            testClipboard = std::move(selected);
+            if (name == L"cut") host.DeleteSelection();
+        }
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"paste") {
-        host.InsertText(testClipboard);
+        if (host.GetLargeFileState().active && testClipboard.size() > kMappedClipboardLimit)
+            return BuildErrorResponse(id, L"Paste is limited to 16 Mi UTF-16 units in large-file mode.");
+        if (!testClipboard.empty() && !host.InsertText(testClipboard))
+            return BuildErrorResponse(id, L"The clipboard text could not be inserted.");
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"deleteSelection") {
         host.DeleteSelection();
         return ResponseWriter(id, true).Finish();
     }
-    if (name == L"delete") {
-        host.DeleteForward();
+    if (name == L"delete" || name == L"backspace") {
+        host.Delete(name == L"backspace");
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"find" || name == L"findNext") {
@@ -933,7 +931,8 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         return response.Finish();
     }
     if (name == L"checkSpelling") {
-        const std::wstring text = GetString(request, "text").value_or(host.GetText());
+        const auto requested = GetString(request, "text");
+        const auto text = requested ? EditorUnits(*requested) : host.GetText();
         const bool available = host.SpellCheckCapability() == classic_notepad::SpellCapability::Available;
         ResponseWriter response(id, true);
         response.AddBool("available", available);
@@ -1002,20 +1001,22 @@ int MacAutomationController::Run()
     std::string line;
 
     while (!shouldClose && std::getline(std::cin, line)) {
-        JsonObject request;
-        std::string parseError;
-        std::string response;
+        @autoreleasepool {
+            JsonObject request;
+            std::string parseError;
+            std::string response;
 
-        JsonParser parser(line);
-        if (!parser.ParseObject(request, parseError)) {
-            response = BuildErrorResponse(0, WideFromUtf8(parseError));
-        } else {
-            response = HandleCommand(host_, testClipboard_, request, shouldClose);
+            JsonParser parser(line);
+            if (!parser.ParseObject(request, parseError)) {
+                response = BuildErrorResponse(0, WideFromUtf8(parseError));
+            } else {
+                response = HandleCommand(host_, testClipboard_, request, shouldClose);
+            }
+
+            host_.PumpEvents();
+            std::cout << response << '\n';
+            std::cout.flush();
         }
-
-        host_.PumpEvents();
-        std::cout << response << '\n';
-        std::cout.flush();
     }
 
     return 0;

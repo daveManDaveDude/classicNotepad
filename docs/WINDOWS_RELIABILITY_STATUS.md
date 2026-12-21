@@ -1,7 +1,7 @@
 # Windows reliability status
 
 - **Status updated:** 5 October 2026
-- **Current project version:** [`VERSION`](../VERSION) (`1.3.1`)
+- **Windows version reviewed** `1.3.1`
 
 This page separates implementation and item-review results from platform qualification. Passing an automation suite does not, by itself, qualify every supported Windows release or the visible application in every configuration.
 

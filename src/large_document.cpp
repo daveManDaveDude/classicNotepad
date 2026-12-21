@@ -483,7 +483,50 @@ bool LargeDocument::PositionToLineColumn(
     std::uint64_t lineStart = 0;
     if (!LineStart(coordinate.line, lineStart, errorMessage)) return false;
     coordinate.column = position >= lineStart ? position - lineStart : 0U;
+    coordinate.visualColumn = prefix.width.suffixColumns;
     return true;
+}
+
+bool LargeDocument::SeekVisualColumn(
+    std::uint64_t lineStart, std::uint64_t contentEnd, std::uint64_t wanted,
+    std::uint64_t& position, std::uint64_t& column, std::wstring& errorMessage) const
+{
+    errorMessage.clear();
+    if (!ValidateRange(lineStart, contentEnd, errorMessage)) return false;
+    position = lineStart;
+    column = 0;
+    // Skip complete subtrees using their incoming tab residue. Only the
+    // partial pieces at the beginning and end of the seek require decoding.
+    const auto skip = [&](const TextSummary& summary, std::uint64_t start) {
+        if (start != position || summary.characters > contentEnd - position) return false;
+        const auto width = summary.width.prefixColumns[column % 8U];
+        if (width > wanted - column) return false;
+        position += summary.characters;
+        column += width;
+        return true;
+    };
+    const auto visit = [&](const auto& self, const Node* node, std::uint64_t start) -> bool {
+        if (!node || position == contentEnd || column == wanted ||
+            start + node->summary.characters <= position || skip(node->summary, start)) return true;
+        if (!self(self, node->left.get(), start)) return false;
+        start += CharacterLength(node->left);
+        const auto end = start + node->piece.characters;
+        if (position < end && position < contentEnd && column < wanted && !skip(node->piece.summary, start)) {
+            std::wstring units;
+            if (!ReadPiece(node->piece, position - start, std::min(contentEnd, end) - position, units, errorMessage)) return false;
+            for (std::size_t i = 0; i < units.size();) {
+                const auto length = IsHighSurrogate(units[i]) ? 2U : 1U;
+                const auto width = units[i] == L'\t' ? 8U - column % 8U : length;
+                if (width > wanted - column) return false;
+                column += width;
+                position += length;
+                i += length;
+            }
+        }
+        return self(self, node->right.get(), end);
+    };
+    visit(visit, root_.get(), 0U);
+    return errorMessage.empty();
 }
 
 bool LargeDocument::LineStart(

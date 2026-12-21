@@ -1139,6 +1139,16 @@ void TestLargeFileEditedWidthSummaries()
 
     const std::string source = "ab\tX\r\nq\t\nZ\r";
     std::vector<std::uint8_t> payload(source.begin(), source.end());
+    LargeFilePieceBuilder separated(LargeFileEncoding::Utf8, 0U, 5U);
+    std::vector<LargeFilePieceSummary> batch;
+    Expect(separated.Consume(payload.data(), 5U, 0U, batch) &&
+            separated.Consume(payload.data() + 5U, payload.size() - 5U, 5U, batch) &&
+            separated.Finish(batch), "Line ending detection accepts CRLF across both chunk and piece seams");
+    const auto endings = separated.LineEndings();
+    Expect(endings.crlfCount == 1 && endings.lfCount == 1 && endings.crCount == 1 &&
+            endings.style == classic_notepad::LineEndingStyle::Mixed &&
+            endings.dominantStyle == classic_notepad::LineEndingStyle::Crlf,
+        "Piece builder preserves mixed line ending counts and the CRLF tie break");
     std::vector<LargeFilePieceSummary> builderPieces;
     Expect(BuildPieceSummaries(LargeFileEncoding::Utf8, payload, 0U, {1U, 2U, 5U}, builderPieces),
         "Width summaries are generated while bounded source pieces are indexed");
@@ -1182,6 +1192,13 @@ void TestLargeFileEditedWidthSummaries()
         });
     Expect(segmented.Initialize(singleCharacterPieces, error) && segmented.MaximumLineColumns() == 9U,
         "Tab residue and line widths compose across one-character piece seams");
+    std::uint64_t position = 0, column = 0;
+    for (auto* model : {&indexed, &segmented}) {
+        Expect(model->SeekVisualColumn(0, 4, 7, position, column, error) && position == 2 && column == 2 &&
+                model->SeekVisualColumn(0, 4, 8, position, column, error) && position == 3 && column == 8 &&
+                model->SeekVisualColumn(6, 8, 100, position, column, error) && position == 8 && column == 8,
+            "Seeking across tabs resolves the leading edge and clamps beyond the line");
+    }
 
     LargeDocument inserted(LargeFileEncoding::Utf8,
         [](std::uint64_t, std::size_t, std::vector<std::uint8_t>&) { return false; });
@@ -1195,6 +1212,8 @@ void TestLargeFileEditedWidthSummaries()
     Expect(inserted.Replace(0U, 0U, supplementary, 0U, 0U, afterStart, afterEnd, error) &&
             inserted.MaximumLineColumns() == 8U,
         "Inserted supplementary scalars and tabs summarize UTF-16 visual columns");
+    Expect(inserted.SeekVisualColumn(0, 4, 2, position, column, error) && position == 1 && column == 1,
+        "A horizontal viewport cannot start in the middle of a surrogate pair");
     auto clone = inserted.Clone();
     Expect(clone != nullptr && clone->MaximumLineColumns() == 8U,
         "Cloned document snapshots retain cached width summaries");

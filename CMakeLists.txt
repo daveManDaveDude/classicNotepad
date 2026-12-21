@@ -19,6 +19,12 @@ set(CLASSIC_NOTEPAD_VERSION_MAJOR "${CMAKE_MATCH_1}")
 set(CLASSIC_NOTEPAD_VERSION_MINOR "${CMAKE_MATCH_2}")
 set(CLASSIC_NOTEPAD_VERSION_PATCH "${CMAKE_MATCH_3}")
 
+# Keep both slices of a universal build usable on the same macOS releases,
+# independent of the SDK on the machine that packages the app.
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
+
 project(ClassicNotepad
     VERSION "${CLASSIC_NOTEPAD_VERSION}"
     LANGUAGES CXX
@@ -90,6 +96,11 @@ set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
 if(WIN32)
     set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
         ${CLASSIC_NOTEPAD_WINDOWS_PLATFORM_SOURCES}
+    )
+elseif(APPLE)
+    list(APPEND CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
+        src/platform/macos/mac_file_io.cpp
+        src/platform/macos/mac_file_io.h
     )
 endif()
 
@@ -297,6 +308,7 @@ if(APPLE)
         src/platform/macos/mac_app.mm
         src/platform/macos/mac_large_file_view.h
         src/platform/macos/mac_large_file_view.mm
+        src/platform/macos/mac_text.h
         src/platform/macos/mac_automation.h
         src/platform/macos/mac_automation.mm
         src/platform/macos/mac_main.mm
@@ -338,6 +350,13 @@ if(APPLE)
     )
 
     add_test(NAME MacSpellingCompileTests COMMAND $<TARGET_FILE:MacSpellingCompileTests>)
+
+    add_executable(MacEditorTests
+        tests/macos_editor_tests.mm
+        src/platform/macos/mac_large_file_view.mm
+    )
+    target_link_libraries(MacEditorTests PRIVATE ClassicNotepadCore ${APPKIT_FRAMEWORK})
+    add_test(NAME MacEditorTests COMMAND $<TARGET_FILE:MacEditorTests>)
 endif()
 
 add_executable(TextConversionTests

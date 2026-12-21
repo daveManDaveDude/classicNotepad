@@ -5,7 +5,7 @@
 
 Classic Notepad is a single-document native desktop recreation of classic Windows Notepad, with Win32, GTK4 Linux, and AppKit macOS targets in the same repository. It keeps the plain local editor feel: one window, one text document, native desktop dialogs, no tabs, no cloud features, no telemetry, and no editor extras that would pull it away from the classic experience.
 
-Current version: [`1.3.1`](VERSION).
+Current version: [`1.3.2`](VERSION).
 
 The feature list describes implemented product behavior; it is not a blanket statement that every platform, Windows version, or visible-app path has completed qualification. The current Windows evidence and remaining qualification gaps are tracked in [Windows reliability status](docs/WINDOWS_RELIABILITY_STATUS.md).
 
@@ -76,9 +76,15 @@ Accepted Linux v1 capability differences:
 
 ## macOS AppKit Target
 
-The macOS target builds as `ClassicNotepadMac.app`. It opens one plain-text AppKit window, uses the shared core document loader/saver, supports New, Open, Save, Save As, command-line file open, missing command-line file creation prompts, unsaved-change prompts, editor commands, Find/Find Next/Replace, Go To, word wrap, font metadata, a status bar, AppKit appearance overrides, and closes the app when the document window closes.
+The macOS target builds as `ClassicNotepadMac.app`. It opens one plain-text AppKit window and quits when the window closes. It supports command-line file open, missing-file creation prompts, unsaved-change prompts, Find/Find Next/Replace, Go To, word wrap, fonts, a status bar, and AppKit appearance overrides.
 
-The macOS File menu intentionally contains New, Open, Save, Save As, Page Setup, and Print. Close and Exit are not duplicated there; Quit lives in the standard application menu as `Quit Classic Notepad`.
+The File menu contains New, Open, Save, Save As, Page Setup, and Print. Quit lives in the standard application menu as `Quit Classic Notepad`.
+
+Files below 48 MiB open in `NSTextView`. At 48 MiB and above, the AppKit editor uses the shared large-document piece tree. It maps a private snapshot so later changes to the source file cannot disrupt editing. The snapshot uses a filesystem clone when available. A full copy needs temporary disk space equal to the source size.
+
+The editor validates the entire large file before switching documents. It accepts ASCII, UTF-8 with or without a BOM, and UTF-16 LE with a BOM. Invalid input or an embedded NUL leaves the previous document open. Large-file saves stream the original encoding and use the dominant line ending for mixed input. Long operations pause editing and show a progress panel. You can cancel Open, Find, Replace All, or a save before it commits.
+
+The large editor lays out wrapped rows on demand and checks spelling in the visible text. Clipboard operations are limited to 16 Mi UTF-16 code units. If copying fails, Cut leaves the selection intact. Page Setup and Print are unavailable for large documents.
 
 Required macOS tools:
 
@@ -106,7 +112,7 @@ Run the shared macOS automation suite:
 python3 tests/automation/run_automation_tests.py --binary build-macos/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac --platform macos
 ```
 
-The visible app uses the AppKit spelling helper on the real `NSTextView`. Headless automation reports spelling as unavailable rather than initializing AppKit spelling services outside the GUI app lifecycle.
+Run the tests from a logged-in macOS desktop session. `MacEditorTests` exercises AppKit input, scrolling, and file handling. Automation uses the AppKit editor with a private test clipboard. Windows are hidden by default except in tests that request a visible window. Pass `--visible` to watch the suite. Use `getLargeFileRange` to read bounded ranges of a large document.
 
 The default macOS script build sets `CMAKE_OSX_ARCHITECTURES=arm64`. Universal builds can be requested explicitly:
 
@@ -133,7 +139,7 @@ Create a local signed universal zip package:
 scripts/package-macos.sh --fresh
 ```
 
-The package script builds `arm64;x86_64`, runs CTest, verifies the app binary with `lipo`, applies ad-hoc signing, runs the shared macOS automation suite, and writes a zip under `artifacts/macos/`.
+The package script builds `arm64;x86_64`, runs CTest, verifies the app binary with `lipo`, applies ad-hoc signing, runs the shared macOS automation suite, and writes a zip under `artifacts/macos/`. Both architectures target macOS 11.0 by default. The package is not notarized.
 
 The app icon is generated at build time from `assets/icons/classic_notepad_large_transparent.png` into `classic_notepad.icns` and copied into the app bundle resources.
 
@@ -149,7 +155,7 @@ lipo -archs build-macos-universal/ClassicNotepadMac.app/Contents/MacOS/ClassicNo
 - UTF-8 with BOM is detected and saved with BOM.
 - UTF-8 without BOM is detected and saved without BOM.
 - UTF-16 LE with BOM is detected and saved with BOM.
-- Files that are not valid UTF-8 fall back to the system ANSI code page.
+- For ordinary files without a BOM, invalid UTF-8 falls back to the system ANSI code page on Windows and to the portable Windows-1252 decoder on macOS and Linux. The mapped editors require valid Unicode.
 - Normal Save preserves the detected encoding.
 - Save As preserves the current document encoding; there is no encoding picker.
 - CRLF, LF, and CR line endings are detected.
@@ -159,11 +165,12 @@ lipo -archs build-macos-universal/ClassicNotepadMac.app/Contents/MacOS/ClassicNo
 - On Windows, source files at or above 48 MiB are routed to the editable large-document control; ordinary files continue to use the multiline Win32 `EDIT` control. The mapped control keeps the immutable source in a 64-bit mapping and overlays edits with a balanced randomized piece tree. Subtree summaries track UTF-16 units, logical line breaks, and CR/LF boundary state for edited-document coordinates and rendering. The scanner publishes bounded source pieces and UTF-8 decoding checkpoints.
 - The Windows large-document implementation handles UTF-8 (with or without BOM), ASCII, and UTF-16 LE with BOM; invalid UTF-8 and legacy ANSI input are reported rather than decoded lossily. Its tested command surface includes editing, selection, bounded clipboard operations, undo, asynchronous find/Replace All, 64-bit Go To, Time/Date, visible-region wrap/spelling, Save, and Save As without materializing the full document in a `std::wstring`. Save streams a generation to a sibling temporary file and rebases after a successful replacement. See the status page for evidence and qualification limits.
 - Inserted text is stored in append-only chunks of at most 64 Ki UTF-16 code units. Undo retains edit descriptions and changed text up to a configurable 64 MiB default; oldest records are evicted when the limit is exceeded. A successful save/rebase discards unreachable inserted chunks and establishes a new saved-generation marker. Clipboard materialization is capped at 16 Mi UTF-16 code units and reports a visible error above that bound. Wrapped layout and spelling retain only the visible viewport plus a small margin. Printing remains explicitly unavailable for mapped large documents because the existing print path is bounded to the normal editor control.
-- The Windows save paths use temporary-file replacement; the portable fallback has not been qualified for the same failure and atomicity guarantees. See [the reliability status](docs/WINDOWS_RELIABILITY_STATUS.md) and the historical plan's retained portable-save note.
+- On macOS, both editors write and flush a temporary file in the destination folder before replacing the destination. If the final rename fails, the error reports the path of the complete recovery copy. The editor updates the document path and saved state only after replacement succeeds.
+- Windows also uses temporary-file replacement. The portable fallback has not been qualified for the same failure and atomicity guarantees. See [the Windows reliability status](docs/WINDOWS_RELIABILITY_STATUS.md) and the historical plan's retained portable-save note.
 
 ## Spell Checking
 
-Classic Notepad uses platform spell-checking services, not bundled dictionaries. Windows uses the Windows Spell Checking API and tries to create an `en-GB` spell checker on startup. Linux/GTK uses `libspelling` with the system Hunspell/Enchant British English dictionary when `libspelling-1-dev` and `hunspell-en-gb` are installed.
+Classic Notepad uses platform spell-checking services. Windows uses the Windows Spell Checking API and tries to create an `en-GB` spell checker on startup. Linux/GTK uses `libspelling` with the system Hunspell/Enchant British English dictionary when `libspelling-1-dev` and `hunspell-en-gb` are installed. Both macOS editors use AppKit's `NSSpellChecker` with the British English dictionary when available.
 
 If British English spell checking is installed, misspelled words in the visible editor area are underlined and right-clicking a marked word opens spelling suggestions.
 
@@ -237,7 +244,7 @@ Useful VS Code tasks are already defined in `.vscode/tasks.json`:
 
 - **build debug**: builds `ClassicNotepad.exe` and `TextConversionTests.exe` in Debug.
 - **build release**: builds the Release configuration.
-- **build macos debug**: builds `ClassicNotepadMac.app`, `TextConversionTests`, and `MacSpellingCompileTests` in Debug.
+- **build macos debug** builds `ClassicNotepadMac.app`, `MacEditorTests`, `MacSpellingCompileTests`, and the shared test targets in Debug.
 - **build macos release**: builds the macOS target in Release under `build-macos-release`.
 - **package macos universal**: builds, signs, verifies, tests, and zips the universal macOS app.
 - **test ordinary**: builds Debug, runs CTest, and then runs the Ordinary automation suite.
@@ -434,7 +441,10 @@ src/
       Info.plist.in             macOS app bundle metadata template
       mac_app.mm, .h            AppKit application, menus, dialogs, editor, printing, status, appearance, and automation host adapter
       mac_automation.mm, .h     macOS JSON-lines automation controller
+      mac_file_io.cpp, .h       Private snapshots, streaming saves, and atomic file replacement
+      mac_large_file_view.mm, .h AppKit editor for mapped documents
       mac_main.mm               macOS entry point
+      mac_text.h                UTF-16 conversion for AppKit ranges and the shared editor
       mac_appearance.mm, .h      AppKit appearance override and semantic text-view colors
       mac_spelling.mm, .h        AppKit spelling configuration helpers
 
@@ -447,6 +457,7 @@ docs/
 
 tests/
   text_conversion_tests.cpp   Console tests for text/document/spell utility behavior
+  macos_editor_tests.mm       AppKit input, layout, and file safety tests
   linux_spelling_probe.cpp    Ubuntu-only libspelling/dictionary probe when available
   automation/                 Shared Windows/Linux/macOS semantic automation suite
 

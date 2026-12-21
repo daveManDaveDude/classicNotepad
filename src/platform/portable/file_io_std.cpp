@@ -21,6 +21,7 @@ std::wstring ErrorMessage(const wchar_t* action, const std::error_code& error)
     return std::wstring(action) + L"\n\n" + std::wstring(message.begin(), message.end());
 }
 
+#ifndef __APPLE__
 std::filesystem::path BuildTempSavePath(const std::filesystem::path& path, int attempt)
 {
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -31,6 +32,7 @@ std::filesystem::path BuildTempSavePath(const std::filesystem::path& path, int a
     tempPath += std::to_wstring(attempt);
     return tempPath;
 }
+#endif
 
 } // namespace
 
@@ -67,6 +69,7 @@ bool ReadFileBytes(const std::wstring& path, std::vector<std::uint8_t>& bytes, s
     return true;
 }
 
+#ifndef __APPLE__
 bool WriteFileBytesAtomically(
     const std::wstring& path,
     const std::vector<std::uint8_t>& bytes,
@@ -139,5 +142,6 @@ bool WriteFileBytesAtomically(
     errorMessage.clear();
     return true;
 }
+#endif
 
 } // namespace classic_notepad

@@ -108,7 +108,7 @@ class EncodingLineEndingTests(unittest.TestCase):
                 app.command("save")
                 self.assertEqual(path.read_bytes(), b"one\ntwo\nthree\nfour")
 
-    @unittest.skipUnless(automation_platform() == "windows", "Windows mapped-file engine matrix")
+    @unittest.skipUnless(automation_platform() in ("windows", "macos"), "Windows and macOS editor behavior")
     def test_source_encoding_and_line_endings_round_trip_through_both_engines(self):
         line_ending_cases = [
             ("crlf", "\r\ncrlf-one\r\ncrlf-two", "Windows (CRLF)", "Windows (CRLF)"),

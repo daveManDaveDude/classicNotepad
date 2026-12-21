@@ -1340,20 +1340,48 @@ class LargeFileModeTests(unittest.TestCase):
                     self.assertGreater(state["indexedBytes"], 0)
                     self.assertGreater(state["pieceCount"], 0)
                     self.assertLessEqual(state["firstUsableMilliseconds"], 2000)
+                    self.assertTrue(state["indexingComplete"])
+                    self.assertEqual(state["indexedBytes"], size)
+                    self.assertEqual(state["maximumLineColumns"], 126)
                     self.assertIn("macos-large", app.command(
                         "getLargeFileRange", start=0, length=64
                     )["text"])
 
+                    # A failed Cut must leave both the document and the last
+                    # successful copy alone. The driver has a private clipboard.
+                    app.command("setSelection", start=0, end=5)
+                    app.command("copy")
+                    app.command("selectAll")
+                    self.assertFalse(app.try_command("cut")["ok"])
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 0, "end": size})
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("setSelection", start=0, end=0)
+                    app.command("paste")
+                    self.assertEqual(app.command("getLargeFileRange", start=0, length=10)["text"], "macosmacos")
+                    app.command("undo")
+                    self.assertFalse(app.try_command("printToTestSink", path=str(destination))["ok"])
+                    self.assertFalse(destination.exists())
+
                     app.command("setSelection", start=5, end=5)
                     app.command("insertText", text="[MAC-EDIT]")
                     self.assertTrue(app.command("getLargeFileState")["largeFile"]["modified"])
+                    self.assertEqual(app.command("getLargeFileState")["largeFile"]["maximumLineColumns"], 136)
                     app.command("undo")
                     self.assertFalse(app.command("getLargeFileState")["largeFile"]["modified"])
+                    self.assertEqual(app.command("getLargeFileState")["largeFile"]["maximumLineColumns"], 126)
                     app.command("setSelection", start=5, end=5)
                     app.command("insertText", text="[MAC-EDIT]")
 
-                    # Save As is deliberately issued without waiting for the
-                    # index worker, exercising the foreground completion path.
+                    invalid = source_dir / "truncated-utf16.txt"
+                    invalid.write_bytes(b"\xff\xfe\x00\xd8")
+                    for failed in (app.try_command("openFile", path=str(invalid)),
+                                   app.try_command("saveAs", path=str(destination_dir))):
+                        self.assertFalse(failed["ok"])
+                        self.assertTrue(failed["error"])
+                    self.assertTrue(destination_dir.is_dir())
+                    self.assertEqual(app.command("getDocumentMetadata")["metadata"]["path"], str(source))
+                    self.assertTrue(app.command("isModified")["modified"])
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 15, "end": 15})
                     app.command("saveAs", path=str(destination))
                     saved_state = app.command("getLargeFileState")["largeFile"]
                     self.assertTrue(saved_state["indexingComplete"])
@@ -1378,6 +1406,21 @@ class LargeFileModeTests(unittest.TestCase):
                     self.assertTrue(app.command("getLargeFileRange", start=0, length=16)["text"].startswith("Nmacos"))
                     self.assertEqual(sha256(source), source_hash)
                     self.assertEqual(list(destination_dir.glob("*.classic-notepad-save-*")), [])
+
+                    # Return to NSTextView and exercise the same UTF-16 contract
+                    # with a supplementary scalar before a CRLF.
+                    app.command("newDocument")
+                    app.command("setText", text="a😀\r\nb")
+                    self.assertFalse(app.try_command("setSelection", start=2, end=2)["ok"])
+                    self.assertEqual(app.command("goToLine", line=2)["selection"], {"start": 5, "end": 5})
+                    app.command("backspace")
+                    self.assertEqual(app.command("getText")["text"], "a😀b")
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], "a😀\r\nb")
+                    self.assertEqual(app.command("find", text="😀")["selection"], {"start": 1, "end": 3})
+                    app.command("replace", text="😀", replacement="🚀")
+                    self.assertEqual(app.command("getText")["text"], "a🚀\r\nb")
+                    self.assertIn("4 characters", app.command("getStatusText")["statusText"])
             finally:
                 if previous_visible is None:
                     os.environ.pop("CLASSIC_NOTEPAD_AUTOMATION_VISIBLE", None)
@@ -1463,7 +1506,7 @@ class LargeFileModeTests(unittest.TestCase):
             self.assertEqual(sha256(saved_path), expected.hexdigest())
             self.assertEqual(list(Path(temp_root).glob("*.classic-notepad-save-*")), [])
 
-    @unittest.skipUnless(automation_platform() == "windows", "large-file mode is Windows-only")
+    @unittest.skipUnless(automation_platform() in ("windows", "macos"), "Windows and macOS editor behavior")
     def test_large_document_is_not_published_until_full_validation_completes(self):
         line = b"source-target".ljust(126, b".") + b"\r\n"
         block = line * 8192
@@ -1540,7 +1583,7 @@ class LargeFileModeTests(unittest.TestCase):
                     expected_saved_hash_with_tail_edit.hexdigest(),
                 )
 
-    @unittest.skipUnless(automation_platform() == "windows", "Windows bounded original-piece save")
+    @unittest.skipUnless(automation_platform() in ("windows", "macos"), "Windows and macOS editor behavior")
     def test_bounded_long_row_with_bom_unicode_and_crlf_seam_saves_exactly(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
             root = Path(temp_root)
@@ -1597,7 +1640,7 @@ class LargeFileModeTests(unittest.TestCase):
                 app.command("saveAs", path=str(empty_saved_path))
                 self.assertEqual(empty_saved_path.read_bytes(), b"")
 
-    @unittest.skipUnless(automation_platform() == "windows", "large-file mode is Windows-only")
+    @unittest.skipUnless(automation_platform() in ("windows", "macos"), "Windows and macOS editor behavior")
     def test_invalid_large_file_never_becomes_save_ready(self):
         line = b"valid-prefix".ljust(126, b".") + b"\r\n"
         block = line * 8192

@@ -7,6 +7,9 @@
 #include "mac_automation.h"
 #include "mac_large_file_view.h"
 #include "mac_spelling.h"
+#include "mac_text.h"
+#include "editor_text_semantics.h"
+#include "text_search_semantics.h"
 #include "text_metadata.h"
 
 #import <AppKit/AppKit.h>
@@ -15,12 +18,15 @@
 #include <cctype>
 #include <cmath>
 #include <ctime>
-#include <cwctype>
+#include <clocale>
 #include <filesystem>
-#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
+
+using classic_notepad::macos::EditorUnits;
+using classic_notepad::macos::StringFromUnits;
+using classic_notepad::macos::ValidEditorText;
 
 constexpr CGFloat kInitialWindowWidth = 760.0;
 constexpr CGFloat kInitialWindowHeight = 520.0;
@@ -38,15 +44,15 @@ static NSString* NSStringFromWide(const std::wstring& text)
     }
 
     static_assert(sizeof(wchar_t) == 4, "macOS wchar_t is expected to be UTF-32.");
-    return [[NSString alloc]
+    return [[[NSString alloc]
         initWithBytes:text.data()
         length:text.size() * sizeof(wchar_t)
-        encoding:NSUTF32LittleEndianStringEncoding];
+        encoding:NSUTF32LittleEndianStringEncoding] autorelease];
 }
 
 static NSString* NSStringFromUtf8(const std::string& text)
 {
-    return [[NSString alloc] initWithUTF8String:text.c_str()];
+    return [NSString stringWithUTF8String:text.c_str()];
 }
 
 static std::wstring WideFromNSString(NSString* text)
@@ -107,7 +113,7 @@ static void ConfigureStandardWindowControls(NSWindow* window)
 
 static void ShowError(NSWindow* parent, NSString* message)
 {
-    NSAlert* alert = [[NSAlert alloc] init];
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
     [alert setAlertStyle:NSAlertStyleCritical];
     [alert setMessageText:@"Classic Notepad"];
     [alert setInformativeText:message == nil ? @"" : message];
@@ -153,52 +159,66 @@ static NSImage* LoadMenuIcon()
     return icon;
 }
 
-static std::string Utf8FromWide(const std::wstring& text)
-{
-    NSMutableString* string = [NSMutableString stringWithString:NSStringFromWide(text)];
-    const char* utf8 = [string UTF8String];
-    return utf8 == nullptr ? std::string() : std::string(utf8);
-}
-
 static std::wstring WideFromUtf8(const std::string& text)
 {
-    NSString* string = [[NSString alloc] initWithUTF8String:text.c_str()];
+    NSString* string = [NSString stringWithUTF8String:text.c_str()];
     return WideFromNSString(string);
 }
 
-static std::wstring LowercaseCopy(std::wstring text)
+static bool IsScalarBoundary(NSString* text, NSUInteger index)
 {
-    std::transform(text.begin(), text.end(), text.begin(), [](wchar_t character) {
-        return static_cast<wchar_t>(std::towlower(character));
-    });
-    return text;
+    return index <= text.length && (index == 0 || index == text.length ||
+        !classic_notepad::IsHighSurrogateUnit([text characterAtIndex:index - 1]) ||
+        !classic_notepad::IsLowSurrogateUnit([text characterAtIndex:index]));
 }
 
-static bool IsWordCharacter(wchar_t character)
-{
-    return std::iswalnum(character) != 0 || character == L'_';
-}
+struct TextLocation {
+    NSUInteger line = 1;
+    NSUInteger column = 1;
+    NSUInteger characters = 0;
+};
 
-static bool HasWordBoundaryAt(const std::wstring& text, std::size_t position)
-{
-    if (position > text.size()) {
-        return false;
+// Keep sparse logical coordinates independent of AppKit's wrapped layout.
+// Edits invalidate only the checkpoints from the changed block onward.
+class TextLocations {
+public:
+    void Invalidate(NSUInteger start)
+    {
+        if (blocks_.size() > start / kBlock) blocks_.resize(start / kBlock);
     }
 
-    const bool leftWord = position > 0U && IsWordCharacter(text[position - 1U]);
-    const bool rightWord = position < text.size() && IsWordCharacter(text[position]);
-    return leftWord != rightWord;
-}
+    TextLocation At(NSString* string, NSUInteger end)
+    {
+        end = std::min(end, string.length);
+        const auto blocks = std::min<NSUInteger>(blocks_.size(), end / kBlock);
+        TextLocation result = blocks ? blocks_[blocks - 1] : TextLocation{};
+        NSUInteger start = blocks * kBlock;
+        unichar previous = start ? [string characterAtIndex:start - 1] : 0;
+        unichar buffer[kBlock];
+        while (start < end) {
+            const auto length = std::min(kBlock, end - start);
+            [string getCharacters:buffer range:NSMakeRange(start, length)];
+            for (NSUInteger i = 0; i < length; ++i) {
+                const auto c = buffer[i];
+                const bool crlf = previous == '\r' && c == '\n';
+                if (!crlf && !(classic_notepad::IsHighSurrogateUnit(previous) &&
+                        classic_notepad::IsLowSurrogateUnit(c))) ++result.characters;
+                if (c == '\r' || c == '\n') {
+                    if (!crlf) ++result.line;
+                    result.column = 1;
+                } else ++result.column;
+                previous = c;
+            }
+            start += length;
+            if (length == kBlock) blocks_.push_back(result);
+        }
+        return result;
+    }
 
-static bool IsWholeWordMatch(const std::wstring& text, std::size_t position, std::size_t length)
-{
-    return HasWordBoundaryAt(text, position) && HasWordBoundaryAt(text, position + length);
-}
-
-static std::size_t CountLines(const std::wstring& text)
-{
-    return 1U + static_cast<std::size_t>(std::count(text.begin(), text.end(), L'\n'));
-}
+private:
+    static constexpr NSUInteger kBlock = 4096;
+    std::vector<TextLocation> blocks_;
+};
 
 static std::wstring BuildPrintSinkText(
     const std::wstring& fontDescription,
@@ -236,7 +256,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     return static_cast<CGFloat>((static_cast<double>(thousandths) * 72.0) / 1000.0);
 }
 
-@interface ClassicNotepadMacDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate, NSMenuItemValidation, MacLargeFileViewDelegate>
+@interface ClassicNotepadMacDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate, NSTextStorageDelegate, NSMenuItemValidation, MacLargeFileViewDelegate>
 @property(nonatomic, strong) NSWindow* window;
 @property(nonatomic, strong) NSTextView* textView;
 @property(nonatomic, strong) NSScrollView* scrollView;
@@ -247,6 +267,9 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)createWindow;
 - (void)openInitialPath;
 - (BOOL)loadPath:(const std::wstring&)path;
+- (BOOL)loadPath:(const std::wstring&)path error:(std::wstring&)error;
+- (BOOL)saveAsPath:(const std::wstring&)path errorMessage:(std::wstring&)errorMessage;
+- (void)setWordWrap:(bool)enabled;
 - (BOOL)largeFileMode;
 - (void)updateWindowTitle;
 - (void)newDocument:(id)sender;
@@ -264,6 +287,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)resetUntitledDocument;
 - (void)setEditorText:(const std::wstring&)text markModified:(BOOL)modified;
 - (void)insertTimeDate:(id)sender;
+- (BOOL)insertTextAtSelection:(const std::wstring&)text;
 - (void)undo:(id)sender;
 - (void)redo:(id)sender;
 - (void)findText:(id)sender;
@@ -295,6 +319,12 @@ static CGFloat PointsFromThousandths(int thousandths)
     bool _automationVisible;
     bool _wordWrap;
     bool _statusBarVisible;
+    bool _closingWindow;
+    bool _installingText;
+    NSUInteger _activeCaret;
+    NSString* _savedText;
+    TextLocations _locations;
+    TextLocation _totals;
     std::wstring _findText;
     bool _findMatchCase;
     bool _findWholeWord;
@@ -365,29 +395,61 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender
 {
     (void)sender;
-    return [self confirmContinueAfterDirtyDocument] ? NSTerminateNow : NSTerminateCancel;
+    return (_closingWindow || [self confirmContinueAfterDirtyDocument]) ? NSTerminateNow : NSTerminateCancel;
 }
 
 - (BOOL)windowShouldClose:(id)sender
 {
     (void)sender;
-    return [self confirmContinueAfterDirtyDocument];
+    _closingWindow = [self confirmContinueAfterDirtyDocument];
+    return _closingWindow;
+}
+
+- (void)rememberSavedText
+{
+    [_savedText release];
+    _savedText = [self.textView.string copy];
+    [self.textView breakUndoCoalescing];
+}
+
+- (void)textStorage:(NSTextStorage*)storage didProcessEditing:(NSTextStorageEditActions)actions
+    range:(NSRange)range changeInLength:(NSInteger)delta
+{
+    if (actions & NSTextStorageEditedCharacters) _locations.Invalidate(range.location);
 }
 
 - (void)textDidChange:(NSNotification*)notification
 {
-    (void)notification;
-    if ([self largeFileMode]) {
-        return;
-    }
-    _document.SetModified(true);
+    if (_installingText || [self largeFileMode]) return;
+    NSString* text = self.textView.string;
+    _totals = _locations.At(text, text.length);
+    _document.SetModified(![text isEqualToString:_savedText ?: @""]);
     [self updateWindowTitle];
     [self updateStatusText];
+}
+
+- (void)textViewDidChangeSelection:(NSNotification*)notification
+{
+    if (_installingText || [self largeFileMode]) return;
+    const NSRange range = self.textView.selectedRange;
+    const NSRange old = [notification.userInfo[@"NSOldSelectedCharacterRange"] rangeValue];
+    _activeCaret = range.length && NSMaxRange(range) == NSMaxRange(old) ? range.location : NSMaxRange(range);
+    [self updateStatusText];
+}
+
+- (BOOL)textView:(NSTextView*)view shouldChangeTextInRange:(NSRange)range replacementString:(NSString*)text
+{
+    if (!IsScalarBoundary(view.string, range.location) || !IsScalarBoundary(view.string, NSMaxRange(range))) return NO;
+    return !text || ValidEditorText(EditorUnits(text));
 }
 
 - (BOOL)application:(NSApplication*)application openFile:(NSString*)filename
 {
     (void)application;
+    if (!self.window) {
+        _initialPath = WideFromNSString(filename);
+        return YES;
+    }
     if (![self confirmContinueAfterDirtyDocument]) {
         return NO;
     }
@@ -495,6 +557,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (BOOL)validateMenuItem:(NSMenuItem*)menuItem
 {
+    if ([MacLargeFileView operationInProgress]) return NO;
     const SEL action = [menuItem action];
     if (action == @selector(toggleWordWrap:)) {
         [menuItem setState:_wordWrap ? NSControlStateValueOn : NSControlStateValueOff];
@@ -505,16 +568,14 @@ static CGFloat PointsFromThousandths(int thousandths)
         return YES;
     }
     if (action == @selector(pageSetupDocument:) || action == @selector(printDocument:)) {
-        return !_automationMode;
+        return !_automationMode && ![self largeFileMode];
     }
     if (action == @selector(undo:)) {
-        if ([self largeFileMode]) {
-            return YES;
-        }
+        if ([self largeFileMode]) return [self.largeFileView canUndo];
         return [[self.textView undoManager] canUndo];
     }
     if (action == @selector(redo:)) {
-        return [[self.textView undoManager] canRedo];
+        return ![self largeFileMode] && [[self.textView undoManager] canRedo];
     }
     if (action == @selector(setAppearanceSystem:)) {
         [menuItem setState:_appearanceTheme == classic_notepad::AppearanceTheme::System ? NSControlStateValueOn : NSControlStateValueOff];
@@ -562,6 +623,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     NSSize contentSize = [self.scrollView contentSize];
     self.textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, contentSize.width, contentSize.height)];
     [self.textView setDelegate:self];
+    self.textView.textStorage.delegate = self;
     [self.textView setMinSize:NSMakeSize(0.0, contentSize.height)];
     [self.textView setMaxSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
     [self.textView setVerticallyResizable:YES];
@@ -593,6 +655,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     [self.statusField setFont:[NSFont systemFontOfSize:12.0]];
     [contentView addSubview:self.statusField];
 
+    [self rememberSavedText];
     [self setWordWrap:_wordWrap];
     [self setStatusBarVisible:_statusBarVisible];
     [self updateWindowTitle];
@@ -618,54 +681,67 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (BOOL)loadPath:(const std::wstring&)path
 {
-    std::uint64_t largeSize = 0;
-    std::wstring sizeError;
-    if ([MacLargeFileView shouldUseForPath:path size:largeSize error:sizeError]) {
-        MacLargeFileView* view = [[MacLargeFileView alloc] initWithFrame:NSMakeRect(0, 0,
-            self.scrollView.contentSize.width, self.scrollView.contentSize.height)];
-        [view setChangeDelegate:self];
-        std::wstring largeError;
-        if (![view openPath:path error:largeError]) {
+    std::wstring error;
+    if ([self loadPath:path error:error]) return YES;
+    if (!_automationMode && !error.empty()) ShowError(self.window, NSStringFromWide(error));
+    return NO;
+}
+
+- (void)installEditor:(MacLargeFileView*)view
+{
+    MacLargeFileView* previous = self.largeFileView;
+    previous.changeDelegate = nil;
+    self.largeFileView = view;
+    NSView* editor = view ? (NSView*)view : self.textView;
+    if (self.scrollView.documentView != editor) {
+        self.scrollView.findBarVisible = NO;
+        [self.scrollView setDocumentView:editor];
+    }
+    [previous closeDocument];
+    [previous release];
+    [self setWordWrap:_wordWrap];
+    [self.scrollView.contentView scrollToPoint:NSZeroPoint];
+    [self.window makeFirstResponder:editor];
+    [editor setNeedsDisplay:YES];
+}
+
+- (BOOL)loadPath:(const std::wstring&)path error:(std::wstring&)error
+{
+    std::uint64_t size = 0;
+    if ([MacLargeFileView shouldUseForPath:path size:size error:error]) {
+        const NSSize bounds = self.scrollView.contentSize;
+        MacLargeFileView* view = [[MacLargeFileView alloc] initWithFrame:NSMakeRect(0, 0, bounds.width, bounds.height)];
+        if (![view openPath:path error:error]) {
             [view release];
-            ShowError(self.window, NSStringFromWide(largeError));
             return NO;
         }
-        if (self.largeFileView != nil) {
-            MacLargeFileView* previousView = self.largeFileView;
-            self.largeFileView = nil;
-            [previousView closeDocument];
-            [previousView release];
-        }
-        self.largeFileView = view;
-        [self.scrollView setDocumentView:view];
-        _document.OpenReadOnlyLargeFile(path,
-            [view largeEncoding] == classic_notepad::LargeFileEncoding::Utf16Le
-                ? classic_notepad::TextEncoding::Utf16LeBom
-                : classic_notepad::TextEncoding::Utf8NoBom);
+        auto metadata = [view metadata];
+        [view setEditorFont:self.textView.font];
+        view.spellingEnabled = _spellingConfiguration.capability == classic_notepad::SpellCapability::Available;
+        _document.CommitReadOnlyLargeFile(std::move(metadata));
+        [[self.textView undoManager] removeAllActions];
+        [self installEditor:view];
+        view.changeDelegate = self;
+        [self.textView setString:@""];
+        [_savedText release];
+        _savedText = nil;
         [self updateWindowTitle];
         [self updateStatusText];
-        [self.window makeFirstResponder:view];
-        [view setNeedsDisplay:YES];
-        [view display];
-        [view markFirstViewportPresented];
+        [view markFirstUsable];
+        if (self.window.visible) [view displayIfNeeded];
         return YES;
     }
-
-    std::wstring editorText;
-    std::wstring errorMessage;
-    if (!_document.Load(path, editorText, errorMessage)) {
-        ShowError(self.window, NSStringFromWide(errorMessage));
+    if (!error.empty()) return NO;
+    Document::StagedLoad staged;
+    if (!_document.PrepareLoad(path, staged, error)) return NO;
+    NSString* text = NSStringFromWide(staged.editorText);
+    if (!text) {
+        error = L"The document could not be converted to Unicode.";
         return NO;
     }
-
-    if (self.largeFileView != nil) {
-        MacLargeFileView* previousView = self.largeFileView;
-        self.largeFileView = nil;
-        [previousView closeDocument];
-        [previousView release];
-        [self.scrollView setDocumentView:self.textView];
-    }
-    [self setEditorText:editorText markModified:NO];
+    _document.CommitLoad(std::move(staged));
+    [self installEditor:nil];
+    [self installText:text markModified:NO];
     return YES;
 }
 
@@ -676,22 +752,14 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (void)largeFileViewDidChange:(MacLargeFileView*)view
 {
-    (void)view;
+    if (view != self.largeFileView) return;
     [self updateWindowTitle];
     [self updateStatusText];
 }
 
 - (void)updateWindowTitle
 {
-    if ([self largeFileMode]) {
-        std::filesystem::path path([self.largeFileView documentPath]);
-        std::wstring title = [self.largeFileView isModified] ? L"*" : L"";
-        title += path.filename().wstring();
-        title += L" - Classic Notepad";
-        [self.window setTitle:NSStringFromWide(title)];
-        [self.window setDocumentEdited:[self.largeFileView isModified]];
-        return;
-    }
+    if ([self largeFileMode]) _document.SetModified([self.largeFileView isModified]);
     [self.window setTitle:WindowTitle(_document)];
     [self.window setDocumentEdited:_document.IsModified()];
 }
@@ -740,7 +808,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)pageSetupDocument:(id)sender
 {
     (void)sender;
-    if (_automationMode) {
+    if (_automationMode || [self largeFileMode]) {
         return;
     }
 
@@ -754,7 +822,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)printDocument:(id)sender
 {
     (void)sender;
-    if (_automationMode) {
+    if (_automationMode || [self largeFileMode]) {
         return;
     }
 
@@ -777,7 +845,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 {
     (void)sender;
 
-    NSAlert* alert = [[NSAlert alloc] init];
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
     [alert setAlertStyle:NSAlertStyleInformational];
     [alert setMessageText:@"Classic Notepad"];
 
@@ -802,68 +870,41 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (BOOL)save
 {
-    if ([self largeFileMode]) {
-        std::wstring errorMessage;
-        if (![self.largeFileView saveToPath:[self.largeFileView documentPath] error:errorMessage]) {
-            ShowError(self.window, NSStringFromWide(errorMessage));
-            return NO;
-        }
-        [self updateWindowTitle];
-        return YES;
-    }
-    if (!_document.HasPath()) {
-        return [self saveAs];
-    }
-
-    std::wstring errorMessage;
-    if (!_document.Save(EditorTextFromTextView(self.textView), errorMessage)) {
-        ShowError(self.window, NSStringFromWide(errorMessage));
-        return NO;
-    }
-
-    [self updateWindowTitle];
-    return YES;
+    if (!_document.HasPath()) return [self saveAs];
+    std::wstring error;
+    if ([self saveAsPath:_document.Path() errorMessage:error]) return YES;
+    if (!_automationMode && !error.empty()) ShowError(self.window, NSStringFromWide(error));
+    return NO;
 }
 
 - (BOOL)saveAs
 {
     NSSavePanel* panel = [NSSavePanel savePanel];
     [panel setCanCreateDirectories:YES];
-    [panel setNameFieldStringValue:NSStringFromWide([self largeFileMode]
-        ? std::filesystem::path([self.largeFileView documentPath]).filename().wstring()
-        : _document.DisplayName())];
-
-    if ([panel runModal] != NSModalResponseOK) {
-        return NO;
-    }
-
-    std::wstring errorMessage;
-    const std::wstring destination = PathFromUrl([panel URL]);
-    const BOOL saved = [self largeFileMode]
-        ? [self.largeFileView saveToPath:destination error:errorMessage]
-        : _document.SaveAs(destination, EditorTextFromTextView(self.textView), errorMessage);
-    if (!saved) {
-        ShowError(self.window, NSStringFromWide(errorMessage));
-        return NO;
-    }
-
-    [self updateWindowTitle];
-    return YES;
+    [panel setNameFieldStringValue:NSStringFromWide(_document.DisplayName())];
+    if ([panel runModal] != NSModalResponseOK) return NO;
+    std::wstring error;
+    if ([self saveAsPath:PathFromUrl(panel.URL) errorMessage:error]) return YES;
+    if (!error.empty()) ShowError(self.window, NSStringFromWide(error));
+    return NO;
 }
 
-- (BOOL)saveAsPath:(const std::wstring&)path errorMessage:(std::wstring&)errorMessage
+- (BOOL)saveAsPath:(const std::wstring&)path errorMessage:(std::wstring&)error
 {
+    if (path.empty()) { error = L"No file path has been selected."; return NO; }
     if ([self largeFileMode]) {
-        if (![self.largeFileView saveToPath:path error:errorMessage]) return NO;
-        _document.OpenReadOnlyLargeFile(path,
-            [self.largeFileView largeEncoding] == classic_notepad::LargeFileEncoding::Utf16Le
-                ? classic_notepad::TextEncoding::Utf16LeBom : classic_notepad::TextEncoding::Utf8NoBom);
-        [self updateWindowTitle]; [self updateStatusText]; return YES;
+        std::wstring destination = path;
+        if (![self.largeFileView saveToPath:destination error:error]) return NO;
+        _document.AdoptLargeFileSaveAs(std::move(destination));
+    } else {
+        const auto text = EditorTextFromTextView(self.textView);
+        if ((text.empty() && self.textView.string.length) || !ValidEditorText(text)) {
+            error = L"The document contains invalid Unicode or an embedded NUL.";
+            return NO;
+        }
+        if (!_document.SaveAs(path, text, error)) return NO;
+        [self rememberSavedText];
     }
-    if (!_document.SaveAs(path, EditorTextFromTextView(self.textView), errorMessage)) {
-        return NO;
-    }
-
     [self updateWindowTitle];
     [self updateStatusText];
     return YES;
@@ -871,7 +912,8 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (BOOL)confirmContinueAfterDirtyDocument
 {
-    if ([self largeFileMode] ? ![self.largeFileView isModified] : !_document.IsModified()) {
+    if ([MacLargeFileView operationInProgress]) return NO;
+    if (!_document.IsModified()) {
         return YES;
     }
 
@@ -879,8 +921,6 @@ static CGFloat PointsFromThousandths(int thousandths)
     case DirtyPromptResult::Save:
         return [self save];
     case DirtyPromptResult::DontSave:
-        _document.SetModified(false);
-        [self updateWindowTitle];
         return YES;
     case DirtyPromptResult::Cancel:
     default:
@@ -890,7 +930,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (DirtyPromptResult)showDirtyPrompt
 {
-    NSAlert* alert = [[NSAlert alloc] init];
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
     [alert setAlertStyle:NSAlertStyleWarning];
     [alert setMessageText:[NSString stringWithFormat:@"Do you want to save changes to %@?", NSStringFromWide(_document.DisplayName())]];
     [alert setInformativeText:@"Your changes will be lost if you don't save them."];
@@ -910,7 +950,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (BOOL)confirmCreateMissingPath:(const std::wstring&)path
 {
-    NSAlert* alert = [[NSAlert alloc] init];
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
     [alert setAlertStyle:NSAlertStyleWarning];
     [alert setMessageText:@"File not found"];
     [alert setInformativeText:[NSString stringWithFormat:@"Cannot find %@. Do you want to create a new file?", NSStringFromWide(path)]];
@@ -921,35 +961,36 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (void)resetUntitledDocument
 {
-    if (self.largeFileView != nil) {
-        MacLargeFileView* previousView = self.largeFileView;
-        self.largeFileView = nil;
-        [previousView closeDocument];
-        [previousView release];
-        [self.scrollView setDocumentView:self.textView];
-    }
     _document.ResetUntitled();
+    [self installEditor:nil];
     [self setEditorText:L"" markModified:NO];
+}
+
+- (void)installText:(NSString*)text markModified:(BOOL)modified
+{
+    _installingText = true;
+    _locations.Invalidate(0);
+    [self.textView setString:text];
+    [self.textView setSelectedRange:NSMakeRange(0, 0)];
+    [[self.textView undoManager] removeAllActions];
+    _activeCaret = 0;
+    _totals = _locations.At(text, text.length);
+    if (!modified) [self rememberSavedText];
+    _document.SetModified(modified);
+    _installingText = false;
+    [self updateWindowTitle];
+    [self updateStatusText];
 }
 
 - (void)setEditorText:(const std::wstring&)text markModified:(BOOL)modified
 {
-    [self.textView setString:NSStringFromWide(text)];
-    [[self.textView undoManager] removeAllActions];
-    _document.SetModified(modified);
-    [self updateWindowTitle];
-    [self updateStatusText];
+    [self installText:StringFromUnits(EditorUnits(text)) markModified:modified];
 }
 
 - (void)insertTimeDate:(id)sender
 {
     (void)sender;
-    if ([self largeFileMode]) {
-        std::wstring error;
-        [self.largeFileView replaceSelectionWithWideText:[self buildTimeDateText] error:error];
-        return;
-    }
-    [self insertTextAtSelection:[self buildTimeDateText]];
+    if (![self insertTextAtSelection:[self buildTimeDateText]]) NSBeep();
 }
 
 - (void)undo:(id)sender
@@ -970,6 +1011,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)redo:(id)sender
 {
     (void)sender;
+    if ([self largeFileMode]) return;
     NSUndoManager* undoManager = [self.textView undoManager];
     if ([undoManager canRedo]) {
         [undoManager redo];
@@ -980,7 +1022,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (void)performFinderAction:(NSTextFinderAction)action
 {
-    NSMenuItem* actionItem = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(performTextFinderAction:) keyEquivalent:@""];
+    NSMenuItem* actionItem = [[[NSMenuItem alloc] initWithTitle:@"" action:@selector(performTextFinderAction:) keyEquivalent:@""] autorelease];
     [actionItem setTag:static_cast<NSInteger>(action)];
     [self.window makeFirstResponder:self.textView];
     [self.textView performTextFinderAction:actionItem];
@@ -990,7 +1032,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 {
     (void)sender;
     if ([self largeFileMode]) {
-        NSAlert* alert = [[NSAlert alloc] init];
+        NSAlert* alert = [[[NSAlert alloc] init] autorelease];
         [alert setMessageText:@"Find"];
         NSView* accessory=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,82)];
         NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 56, 300, 24)];
@@ -1032,7 +1074,11 @@ static CGFloat PointsFromThousandths(int thousandths)
         const NSModalResponse response=[alert runModal];std::wstring error;
         const std::wstring needle=WideFromNSString(find.stringValue), value=WideFromNSString(replacement.stringValue);
         const BOOL matchCase=match.state==NSControlStateValueOn,wholeWord=whole.state==NSControlStateValueOn;
-        if(response==NSAlertFirstButtonReturn){if([self.largeFileView findText:needle matchCase:matchCase wholeWord:wholeWord forward:YES error:error])[self.largeFileView replaceSelectionWithWideText:value error:error];}
+        if (response == NSAlertFirstButtonReturn) {
+            if ([self.largeFileView selectionMatches:needle matchCase:matchCase wholeWord:wholeWord] ||
+                [self.largeFileView findText:needle matchCase:matchCase wholeWord:wholeWord forward:YES error:error])
+                [self.largeFileView replaceSelectionWithWideText:value error:error];
+        }
         else if(response==NSAlertSecondButtonReturn)[self.largeFileView replaceAllText:needle replacement:value matchCase:matchCase wholeWord:wholeWord error:error];
         if(!error.empty())ShowError(self.window,NSStringFromWide(error));
         [self.window makeFirstResponder:self.largeFileView];return;
@@ -1043,25 +1089,29 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)goToLine:(id)sender
 {
     (void)sender;
-    const std::size_t lineCount = [self largeFileMode] ? static_cast<std::size_t>([self.largeFileView lineCount]) : CountLines([self getText]);
+    const std::size_t lineCount = [self largeFileMode] ? [self.largeFileView lineCount] : _totals.line;
+    const auto line = [self largeFileMode] ? [self.largeFileView caretLine] + 1 :
+        _locations.At(self.textView.string, _activeCaret).line;
 
-    NSAlert* alert = [[NSAlert alloc] init];
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
     [alert setMessageText:@"Go To Line"];
     [alert setInformativeText:[NSString stringWithFormat:@"Line number (1-%zu):", lineCount]];
     [alert addButtonWithTitle:@"Go To"];
     [alert addButtonWithTitle:@"Cancel"];
 
-    NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 24)];
-    [input setStringValue:@"1"];
+    NSTextField* input = [[[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 24)] autorelease];
+    [input setStringValue:[@(line) stringValue]];
     [alert setAccessoryView:input];
     [[alert window] setInitialFirstResponder:input];
 
     if ([alert runModal] != NSAlertFirstButtonReturn) {
-        [self.window makeFirstResponder:self.textView];
+        [self.window makeFirstResponder:self.scrollView.documentView];
         return;
     }
 
-    const long long lineNumber = [[input stringValue] longLongValue];
+    NSScanner* scanner = [NSScanner scannerWithString:input.stringValue];
+    long long lineNumber = 0;
+    if (![scanner scanLongLong:&lineNumber] || !scanner.isAtEnd) lineNumber = 0;
     std::wstring errorMessage;
     if (![self goToLineNumber:lineNumber errorMessage:errorMessage]) {
         ShowError(self.window, NSStringFromWide(errorMessage));
@@ -1107,7 +1157,7 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (void)updateStatusText
 {
-    if (self.statusField == nil) {
+    if (self.statusField == nil || !_statusBarVisible) {
         return;
     }
 
@@ -1116,11 +1166,8 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (std::wstring)getText
 {
-    if ([self largeFileMode]) {
-        std::wstring error;
-        return [self.largeFileView boundedTextFrom:0 length:std::min<std::uint64_t>([self.largeFileView characterCount], 1024U * 1024U) error:error];
-    }
-    return EditorTextFromTextView(self.textView);
+    if ([self largeFileMode]) return {};
+    return EditorUnits(self.textView.string);
 }
 
 - (void)setTextForAutomation:(const std::wstring&)text
@@ -1128,13 +1175,18 @@ static CGFloat PointsFromThousandths(int thousandths)
     [self setEditorText:text markModified:YES];
 }
 
-- (void)insertTextAtSelection:(const std::wstring&)text
+- (BOOL)insertTextAtSelection:(const std::wstring&)text
 {
-    if ([self largeFileMode]) { std::wstring error; [self.largeFileView replaceSelectionWithWideText:text error:error]; return; }
-    [self.textView insertText:NSStringFromWide(text) replacementRange:[self.textView selectedRange]];
-    _document.SetModified(true);
-    [self updateWindowTitle];
-    [self updateStatusText];
+    if ([self largeFileMode]) {
+        std::wstring error;
+        return [self.largeFileView replaceSelectionWithWideText:text error:error];
+    }
+    auto units = EditorUnits(text);
+    if (!ValidEditorText(units)) return NO;
+    [self.textView breakUndoCoalescing];
+    [self.textView insertText:StringFromUnits(units) replacementRange:self.textView.selectedRange];
+    [self.textView breakUndoCoalescing];
+    return YES;
 }
 
 - (classic_notepad::macos::MacAutomationSelection)getSelectionForAutomation
@@ -1144,173 +1196,138 @@ static CGFloat PointsFromThousandths(int thousandths)
     return {static_cast<std::size_t>(range.location), static_cast<std::size_t>(range.location + range.length)};
 }
 
-- (void)setSelectionStart:(std::size_t)start end:(std::size_t)end
+- (BOOL)setSelectionStart:(std::size_t)start end:(std::size_t)end
 {
-    if ([self largeFileMode]) { std::wstring error; [self.largeFileView setSelectionStart:start end:end error:error]; return; }
-    const std::wstring text = [self getText];
-    start = std::min(start, text.size());
-    end = std::min(end, text.size());
-    if (end < start) {
-        end = start;
+    if ([self largeFileMode]) {
+        std::wstring error;
+        return [self.largeFileView setSelectionStart:start end:end error:error];
     }
-    [self.textView setSelectedRange:NSMakeRange(start, end - start)];
-    [self.textView scrollRangeToVisible:[self.textView selectedRange]];
+    NSString* text = self.textView.string;
+    if (!IsScalarBoundary(text, start) || !IsScalarBoundary(text, end)) return NO;
+    const NSRange range = NSMakeRange(std::min(start, end), std::max(start, end) - std::min(start, end));
+    [self.textView setSelectedRange:range];
+    [self.textView scrollRangeToVisible:range];
+    _activeCaret = end;
     [self updateStatusText];
+    return YES;
 }
 
 - (void)deleteSelectionForAutomation
 {
-    if ([self largeFileMode]) { std::wstring error; [self.largeFileView replaceSelectionWithWideText:L"" error:error]; return; }
-    [self.textView insertText:@"" replacementRange:[self.textView selectedRange]];
-    _document.SetModified(true);
-    [self updateWindowTitle];
-    [self updateStatusText];
+    const auto selection = [self getSelectionForAutomation];
+    if (selection.start != selection.end) [self insertTextAtSelection:L""];
 }
 
-- (void)deleteForwardForAutomation
+- (void)deleteForAutomation:(BOOL)backward
 {
-    if ([self largeFileMode]) { [self.largeFileView deleteForward:nil]; return; }
-    NSRange range = [self.textView selectedRange];
-    const std::wstring text = [self getText];
-    if (range.length == 0 && range.location < text.size()) {
-        range.length = 1;
+    if ([self largeFileMode]) {
+        if (backward) [self.largeFileView deleteBackward:nil];
+        else [self.largeFileView deleteForward:nil];
+        return;
+    }
+    NSRange range = self.textView.selectedRange;
+    if (range.length == 0) {
+        const NSUInteger start = range.location > 2 ? range.location - 2 : 0;
+        const auto units = EditorUnits([self.textView.string substringWithRange:
+            NSMakeRange(start, std::min<NSUInteger>(4, self.textView.string.length - start))]);
+        classic_notepad::TextUnitRange adjacent;
+        if (!classic_notepad::CollapsedDeleteRange(units, range.location - start, backward, adjacent) ||
+            adjacent.start == adjacent.end) return;
+        range = NSMakeRange(start + adjacent.start, adjacent.end - adjacent.start);
     }
     [self.textView insertText:@"" replacementRange:range];
-    _document.SetModified(true);
-    [self updateWindowTitle];
-    [self updateStatusText];
 }
 
 - (bool)findText:(const std::wstring&)needle matchCase:(bool)matchCase wholeWord:(bool)wholeWord searchDown:(bool)searchDown
 {
-    if (needle.empty()) {
-        return false;
-    }
-
-    _findText = needle;
-    return [self findStoredTextMatchCase:matchCase wholeWord:wholeWord searchDown:searchDown];
+    if (needle.empty()) return false;
+    _findText = EditorUnits(needle);
+    const auto before = [self getSelectionForAutomation];
+    const auto edge = searchDown ? 0 : ([self largeFileMode] ? [self.largeFileView characterCount] : self.textView.string.length);
+    [self setSelectionStart:edge end:edge];
+    if ([self findStoredTextMatchCase:matchCase wholeWord:wholeWord searchDown:searchDown]) return true;
+    [self setSelectionStart:before.start end:before.end];
+    return false;
 }
 
 - (bool)findStoredTextMatchCase:(bool)matchCase wholeWord:(bool)wholeWord searchDown:(bool)searchDown
 {
-    if (_findText.empty()) {
-        return false;
+    if (_findText.empty()) return false;
+    if ([self largeFileMode]) {
+        std::wstring error;
+        return [self.largeFileView findText:_findText matchCase:matchCase wholeWord:wholeWord forward:searchDown error:error];
     }
-    if ([self largeFileMode]) { std::wstring error; return [self.largeFileView findText:_findText matchCase:matchCase wholeWord:wholeWord forward:searchDown error:error]; }
-
-    const std::wstring source = [self getText];
-    const std::wstring haystack = matchCase ? source : LowercaseCopy(source);
-    const std::wstring needle = matchCase ? _findText : LowercaseCopy(_findText);
-    const NSRange selection = [self.textView selectedRange];
-
-    if (searchDown) {
-        std::size_t start = static_cast<std::size_t>(selection.location + selection.length);
-        for (;;) {
-            const std::size_t found = haystack.find(needle, start);
-            if (found == std::wstring::npos) {
-                return false;
-            }
-            if (!wholeWord || IsWholeWordMatch(source, found, needle.size())) {
-                [self setSelectionStart:found end:found + needle.size()];
-                return true;
-            }
-            start = found + 1U;
-        }
+    const auto source = [self getText];
+    const auto selection = [self getSelectionForAutomation];
+    const auto limit = searchDown ? source.size() : selection.start;
+    if (_findText.size() > limit) return false;
+    auto position = searchDown ? selection.end : limit - _findText.size();
+    while (position <= limit - _findText.size()) {
+        if (classic_notepad::SearchTextMatchesAt(source, position, _findText, matchCase, wholeWord))
+            return [self setSelectionStart:position end:position + _findText.size()];
+        if (!searchDown && !position) break;
+        if (searchDown) ++position; else --position;
     }
-
-    std::size_t start = static_cast<std::size_t>(selection.location);
-    while (start <= haystack.size()) {
-        const std::size_t found = haystack.rfind(needle, start == 0U ? 0U : start - 1U);
-        if (found == std::wstring::npos) {
-            return false;
-        }
-        if (!wholeWord || IsWholeWordMatch(source, found, needle.size())) {
-            [self setSelectionStart:found end:found + needle.size()];
-            return true;
-        }
-        if (found == 0U) {
-            return false;
-        }
-        start = found;
-    }
-
     return false;
 }
 
-- (bool)replaceText:(const std::wstring&)needle replacement:(const std::wstring&)replacement matchCase:(bool)matchCase wholeWord:(bool)wholeWord searchDown:(bool)searchDown
+- (bool)replaceText:(const std::wstring&)needle replacement:(const std::wstring&)replacement
+    matchCase:(bool)matchCase wholeWord:(bool)wholeWord searchDown:(bool)searchDown
 {
-    if (![self findText:needle matchCase:matchCase wholeWord:wholeWord searchDown:searchDown]) {
-        return false;
-    }
-
-    [self insertTextAtSelection:replacement];
-    return true;
+    const auto units = EditorUnits(needle);
+    const auto selection = [self getSelectionForAutomation];
+    const bool selected = [self largeFileMode] ?
+        [self.largeFileView selectionMatches:units matchCase:matchCase wholeWord:wholeWord] :
+        selection.end - selection.start == units.size() &&
+        classic_notepad::SearchTextMatchesAt([self getText], selection.start, units, matchCase, wholeWord);
+    if (!selected && ![self findText:units matchCase:matchCase wholeWord:wholeWord searchDown:searchDown]) return false;
+    return [self insertTextAtSelection:replacement];
 }
 
-- (std::size_t)replaceAllText:(const std::wstring&)needle replacement:(const std::wstring&)replacement matchCase:(bool)matchCase wholeWord:(bool)wholeWord
+- (std::size_t)replaceAllText:(const std::wstring&)needle replacement:(const std::wstring&)replacement
+    matchCase:(bool)matchCase wholeWord:(bool)wholeWord
 {
-    if (needle.empty()) {
-        return 0;
+    if (needle.empty()) return 0;
+    if ([self largeFileMode]) {
+        std::wstring error;
+        return [self.largeFileView replaceAllText:needle replacement:replacement matchCase:matchCase wholeWord:wholeWord error:error];
     }
-    if ([self largeFileMode]) { std::wstring error; return static_cast<std::size_t>([self.largeFileView replaceAllText:needle replacement:replacement matchCase:matchCase wholeWord:wholeWord error:error]); }
-
-    const std::wstring source = [self getText];
-    const std::wstring haystack = matchCase ? source : LowercaseCopy(source);
-    const std::wstring searchNeedle = matchCase ? needle : LowercaseCopy(needle);
+    const auto source = [self getText];
+    const auto search = EditorUnits(needle);
+    const auto value = EditorUnits(replacement);
     std::wstring result;
     std::size_t count = 0;
-    std::size_t cursor = 0;
-
-    while (cursor < source.size()) {
-        const std::size_t found = haystack.find(searchNeedle, cursor);
-        if (found == std::wstring::npos) {
-            result.append(source.substr(cursor));
-            break;
-        }
-
-        if (wholeWord && !IsWholeWordMatch(source, found, needle.size())) {
-            result.append(source.substr(cursor, found - cursor + 1U));
-            cursor = found + 1U;
-            continue;
-        }
-
-        result.append(source.substr(cursor, found - cursor));
-        result.append(replacement);
-        cursor = found + needle.size();
-        ++count;
+    for (std::size_t cursor = 0; cursor < source.size();) {
+        if (classic_notepad::SearchTextMatchesAt(source, cursor, search, matchCase, wholeWord)) {
+            result += value;
+            cursor += search.size();
+            ++count;
+        } else result.push_back(source[cursor++]);
     }
-
-    if (count > 0U) {
-        [self setTextForAutomation:result];
+    if (count) {
+        [self.textView breakUndoCoalescing];
+        [self.textView insertText:StringFromUnits(result) replacementRange:NSMakeRange(0, source.size())];
+        [self.textView breakUndoCoalescing];
     }
     return count;
 }
 
-- (bool)goToLineNumber:(long long)lineNumber errorMessage:(std::wstring&)errorMessage
+- (bool)goToLineNumber:(long long)lineNumber errorMessage:(std::wstring&)error
 {
-    if ([self largeFileMode]) {
-        if (lineNumber < 1 || static_cast<std::uint64_t>(lineNumber) > [self.largeFileView lineCount]) {
-            errorMessage = L"Line number is outside the indexed document."; return false;
-        }
-        return [self.largeFileView goToLine:static_cast<std::uint64_t>(lineNumber) error:errorMessage];
-    }
-    const std::wstring text = [self getText];
-    const std::size_t lineCount = CountLines(text);
-    if (lineNumber < 1 || static_cast<std::size_t>(lineNumber) > lineCount) {
-        errorMessage = L"Line number must be between 1 and ";
-        errorMessage += std::to_wstring(lineCount);
+    const auto count = [self largeFileMode] ? [self.largeFileView lineCount] : _totals.line;
+    if (lineNumber < 1 || static_cast<std::uint64_t>(lineNumber) > count) {
+        error = L"Line number must be between 1 and " + std::to_wstring(count) + L".";
         return false;
     }
-
-    std::size_t position = 0;
-    for (int line = 1; line < lineNumber && position < text.size(); ++position) {
-        if (text[position] == L'\n') {
-            ++line;
-        }
+    if ([self largeFileMode]) return [self.largeFileView goToLine:lineNumber error:error];
+    NSString* text = self.textView.string;
+    NSUInteger position = 0;
+    for (long long line = 1; line < lineNumber;) {
+        const auto c = [text characterAtIndex:position++];
+        if (c == '\r' && position < text.length && [text characterAtIndex:position] == '\n') ++position;
+        if (c == '\r' || c == '\n') ++line;
     }
-
-    [self setSelectionStart:position end:position];
-    return true;
+    return [self setSelectionStart:position end:position];
 }
 
 - (std::wstring)buildTimeDateText
@@ -1327,8 +1344,8 @@ static CGFloat PointsFromThousandths(int thousandths)
 {
     _wordWrap = enabled;
     if ([self largeFileMode]) {
-        [self.largeFileView setWordWrapEnabled:enabled];
         [self.scrollView setHasHorizontalScroller:!enabled];
+        [self.largeFileView setWordWrapEnabled:enabled];
         [[NSApp mainMenu] update]; return;
     }
     NSTextContainer* container = [self.textView textContainer];
@@ -1356,6 +1373,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     }
 
     [self.statusField setHidden:!visible];
+    if (visible) [self updateStatusText];
     NSScrollView* scrollView = self.scrollView;
     NSRect contentBounds = [[self.window contentView] bounds];
     const CGFloat statusHeight = visible ? 24.0 : 0.0;
@@ -1371,47 +1389,35 @@ static CGFloat PointsFromThousandths(int thousandths)
         return false;
     }
     _fontDescription = font;
-    [self.textView setFont:[NSFont userFixedPitchFontOfSize:13.0]];
-    if ([self largeFileMode]) [self.largeFileView setEditorFont:[NSFont userFixedPitchFontOfSize:13.0]];
+    NSString* name = NSStringFromWide(font);
+    NSRange space = [name rangeOfString:@" " options:NSBackwardsSearch];
+    CGFloat size = 13;
+    if (space.location != NSNotFound) {
+        const auto requested = [name substringFromIndex:NSMaxRange(space)].doubleValue;
+        if (requested > 0 && std::isfinite(requested)) {
+            size = std::clamp<CGFloat>(requested, 1, 512);
+            name = [name substringToIndex:space.location];
+        }
+    }
+    NSFont* selected = [NSFont fontWithName:name size:size] ?: [NSFont userFixedPitchFontOfSize:size];
+    self.textView.font = selected;
+    [self.largeFileView setEditorFont:selected];
     return true;
 }
 
 - (std::wstring)buildStatusText
 {
-    if ([self largeFileMode]) {
-        std::wstring status = L"Ln " + std::to_wstring([self.largeFileView caretLine] + 1) +
-            L", Col " + std::to_wstring([self.largeFileView caretColumn] + 1) + L"  " +
-            std::to_wstring([self.largeFileView characterCount]) + L" characters  ";
-        status += [self.largeFileView isIndexingComplete] ? L"Indexed  " :
-            (L"Indexing " + std::to_wstring(([self.largeFileView indexedBytes] * 100) / std::max<std::uint64_t>(1, [self.largeFileView fileSize])) + L"%  ");
-        status += [self.largeFileView largeEncoding] == classic_notepad::LargeFileEncoding::Utf16Le ? L"UTF-16 LE" : L"UTF-8";
-        return status;
-    }
-    const std::wstring text = [self getText];
-    const classic_notepad::macos::MacAutomationSelection selection = [self getSelectionForAutomation];
-    std::size_t line = 1;
-    std::size_t column = 1;
-    const std::size_t caret = std::min(selection.start, text.size());
-    for (std::size_t index = 0; index < caret; ++index) {
-        if (text[index] == L'\n') {
-            ++line;
-            column = 1;
-        } else if (text[index] != L'\r') {
-            ++column;
-        }
-    }
-
-    std::wstring status = L"Ln ";
-    status += std::to_wstring(line);
-    status += L", Col ";
-    status += std::to_wstring(column);
-    status += L"  ";
-    status += classic_notepad::FormatCharacterCount(classic_notepad::CountStatusCharacters(text));
-    status += L"  ";
-    status += classic_notepad::FormatLineEnding(_document.LineEnding());
-    status += L"  ";
-    status += classic_notepad::FormatEncoding(_document.Encoding());
-    return status;
+    const bool mapped = [self largeFileMode];
+    const auto location = mapped ? TextLocation{} :
+        _locations.At(self.textView.string, std::min(_activeCaret, self.textView.string.length));
+    const auto line = mapped ? [self.largeFileView caretLine] + 1 : location.line;
+    const auto column = mapped ? [self.largeFileView caretColumn] + 1 : location.column;
+    const auto count = mapped ? [self.largeFileView displayedCharacterCount] : _totals.characters;
+    return L"Ln " + classic_notepad::FormatNumberWithSeparators(line) +
+        L", Col " + classic_notepad::FormatNumberWithSeparators(column) + L"  " +
+        classic_notepad::FormatCharacterCount(count) + L"  " +
+        classic_notepad::FormatLineEnding(_document.LineEnding()) + L"  " +
+        classic_notepad::FormatEncoding(_document.Encoding());
 }
 
 - (classic_notepad::macos::MacAutomationDocumentMetadata)getMetadataForAutomation
@@ -1429,6 +1435,10 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (bool)printToTestSink:(const std::wstring&)path errorMessage:(std::wstring&)errorMessage
 {
     std::vector<std::uint8_t> bytes;
+    if ([self largeFileMode]) {
+        errorMessage = L"Printing is unavailable for large documents.";
+        return false;
+    }
     const std::wstring sinkText = BuildPrintSinkText(_fontDescription, _pageMargins, [self getText]);
     if (!classic_notepad::EncodeTextBytes(sinkText, classic_notepad::TextEncoding::Utf8NoBom, bytes, errorMessage)) {
         return false;
@@ -1462,7 +1472,7 @@ static CGFloat PointsFromThousandths(int thousandths)
         return issues;
     }
 
-    NSString* string = NSStringFromWide(text);
+    NSString* string = StringFromUnits(EditorUnits(text));
     NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
     NSInteger offset = 0;
     while (offset < static_cast<NSInteger>([string length])) {
@@ -1583,23 +1593,24 @@ public:
     void NewDocument() override { [delegate_ resetUntitledDocument]; }
     bool OpenFile(const std::wstring& path, std::wstring& errorMessage) override
     {
-        (void)errorMessage;
-        return [delegate_ loadPath:path] == YES;
+        return [delegate_ loadPath:path error:errorMessage] == YES;
     }
     bool Save(std::wstring& errorMessage) override
     {
-        if ([delegate_ save]) {
-            return true;
-        }
-        errorMessage = L"Save failed.";
-        return false;
+        return [delegate_ saveAsPath:[delegate_ getMetadataForAutomation].path errorMessage:errorMessage];
     }
     bool SaveAs(const std::wstring& path, std::wstring& errorMessage) override
     {
         return [delegate_ saveAsPath:path errorMessage:errorMessage] == YES;
     }
     void SetText(const std::wstring& text) override { [delegate_ setTextForAutomation:text]; }
-    void InsertText(const std::wstring& text) override { [delegate_ insertTextAtSelection:text]; }
+    bool InsertText(const std::wstring& text) override { return [delegate_ insertTextAtSelection:text]; }
+    bool SelectedText(std::wstring& result, std::wstring& error) const override
+    {
+        if ([delegate_ largeFileMode]) result = [delegate_.largeFileView selectedWideText:error];
+        else result = EditorUnits([delegate_.textView.string substringWithRange:delegate_.textView.selectedRange]);
+        return error.empty();
+    }
     std::wstring GetText() const override { return [delegate_ getText]; }
     std::wstring GetTitle() const override { return WideFromNSString([delegate_.window title]); }
     bool IsModified() const override { return [delegate_.window isDocumentEdited] == YES; }
@@ -1612,11 +1623,11 @@ public:
     {
         return [delegate_ getSelectionForAutomation];
     }
-    void SetSelection(std::size_t start, std::size_t end) override { [delegate_ setSelectionStart:start end:end]; }
-    void SelectAll() override { if([delegate_ largeFileMode])[delegate_.largeFileView selectAll:nil];else[delegate_.textView selectAll:nil]; }
-    void Undo() override { if([delegate_ largeFileMode])[delegate_.largeFileView undo:nil];else[[delegate_.textView undoManager] undo]; }
+    bool SetSelection(std::size_t start, std::size_t end) override { return [delegate_ setSelectionStart:start end:end]; }
+    void SelectAll() override { [delegate_.scrollView.documentView selectAll:nil]; }
+    void Undo() override { [delegate_ undo:nil]; }
     void DeleteSelection() override { [delegate_ deleteSelectionForAutomation]; }
-    void DeleteForward() override { [delegate_ deleteForwardForAutomation]; }
+    void Delete(bool backward) override { [delegate_ deleteForAutomation:backward]; }
     bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool searchDown) override
     {
         return [delegate_ findText:text matchCase:matchCase wholeWord:wholeWord searchDown:searchDown];
@@ -1698,371 +1709,55 @@ public:
     classic_notepad::macos::MacAutomationLargeFileState GetLargeFileState() const override
     {
         classic_notepad::macos::MacAutomationLargeFileState state;
-        MacLargeFileView* view=delegate_.largeFileView;
-        if(view==nil)return state;
-        state.active=true;state.editable=[view isEncodingValid];state.indexingComplete=[view isIndexingComplete];
-        state.encodingValid=[view isEncodingValid];state.modified=[view isModified];state.fileSize=[view fileSize];
-        state.indexedBytes=[view indexedBytes];state.characterCount=[view characterCount];state.lineCount=[view lineCount];
-        state.maximumLineColumns=[view maximumLineColumns];state.caret=[view caretPosition];
-        state.selectionStart=[view selectionStart];state.selectionEnd=[view selectionEnd];state.topLine=[view topVisibleLine];
-        state.pieceCount=[view pieceCount];state.insertedBufferBytes=[view insertedBufferBytes];
-        state.firstUsableMilliseconds=[view firstUsableMilliseconds];state.firstViewportPaintMilliseconds=[view firstViewportPaintMilliseconds];
-        state.fullIndexMilliseconds=[view fullIndexMilliseconds];return state;
+        MacLargeFileView* view = delegate_.largeFileView;
+        if (!view) return state;
+        state.active = true;
+        state.editable = view.isEncodingValid;
+        state.indexingComplete = view.isIndexingComplete;
+        state.encodingValid = view.isEncodingValid;
+        state.modified = view.isModified;
+        state.fileSize = view.fileSize;
+        state.indexedBytes = view.indexedBytes;
+        state.characterCount = view.characterCount;
+        state.lineCount = view.lineCount;
+        state.maximumLineColumns = view.maximumLineColumns;
+        state.caret = view.caretPosition;
+        state.selectionStart = view.selectionStart;
+        state.selectionEnd = view.selectionEnd;
+        state.topLine = view.topVisibleLine;
+        state.pieceCount = view.pieceCount;
+        state.insertedBufferBytes = view.insertedBufferBytes;
+        state.firstUsableMilliseconds = view.firstUsableMilliseconds;
+        state.firstViewportPaintMilliseconds = view.firstViewportPaintMilliseconds;
+        state.fullIndexMilliseconds = view.fullIndexMilliseconds;
+        return state;
     }
-    bool GetLargeFileRange(std::uint64_t start,std::uint64_t length,std::wstring& text,std::wstring& errorMessage) const override
+    bool GetLargeFileRange(std::uint64_t start, std::uint64_t length, std::wstring& text,
+        std::wstring& errorMessage) const override
     {
-        if(delegate_.largeFileView==nil){errorMessage=L"Large-file mode is not active.";return false;}
-        constexpr std::uint64_t limit=1024U*1024U;
-        if(length>limit){errorMessage=L"Automation large-file ranges are limited to 1 Mi UTF-16 units.";return false;}
-        text=[delegate_.largeFileView boundedTextFrom:start length:length error:errorMessage];return errorMessage.empty();
+        if (!delegate_.largeFileView) {
+            errorMessage = L"Large-file mode is not active.";
+            return false;
+        }
+        if (length > 1024U * 1024U) {
+            errorMessage = L"Automation large-file ranges are limited to 1 Mi UTF-16 units.";
+            return false;
+        }
+        text = [delegate_.largeFileView boundedTextFrom:start length:length error:errorMessage];
+        if (!classic_notepad::IsValidInsertedText(text)) errorMessage = L"The range splits a surrogate pair.";
+        return errorMessage.empty();
     }
 
 private:
     ClassicNotepadMacDelegate* delegate_;
 };
 
-class HeadlessMacAutomationHost final : public classic_notepad::macos::MacAutomationHost {
-public:
-    explicit HeadlessMacAutomationHost(std::wstring initialPath)
-    {
-        document_.ResetUntitled();
-        appearance_.theme = classic_notepad::macos::AppearanceThemeFromEnvironment();
-        ApplyTheme(appearance_.theme);
-        spellingCapability_ = classic_notepad::SpellCapability::MissingBackend;
-        if (!initialPath.empty()) {
-            std::wstring error;
-            if (!PathExists(initialPath)) {
-                document_.ResetNewFile(initialPath);
-            } else {
-                OpenFile(initialPath, error);
-            }
-        }
-    }
-
-    void PumpEvents() override {}
-    void NewDocument() override
-    {
-        PushUndo();
-        document_.ResetUntitled();
-        text_.clear();
-        selection_ = {};
-    }
-    bool OpenFile(const std::wstring& path, std::wstring& errorMessage) override
-    {
-        std::wstring editorText;
-        if (!document_.Load(path, editorText, errorMessage)) {
-            return false;
-        }
-        text_ = editorText;
-        selection_ = {};
-        undoText_.reset();
-        return true;
-    }
-    bool Save(std::wstring& errorMessage) override { return document_.Save(text_, errorMessage); }
-    bool SaveAs(const std::wstring& path, std::wstring& errorMessage) override { return document_.SaveAs(path, text_, errorMessage); }
-    void SetText(const std::wstring& text) override
-    {
-        PushUndo();
-        text_ = text;
-        selection_ = {0, 0};
-        document_.SetModified(true);
-    }
-    void InsertText(const std::wstring& text) override
-    {
-        PushUndo();
-        const std::size_t start = std::min(selection_.start, text_.size());
-        const std::size_t end = std::min(selection_.end, text_.size());
-        text_.replace(start, end - start, text);
-        selection_ = {start + text.size(), start + text.size()};
-        document_.SetModified(true);
-    }
-    std::wstring GetText() const override { return text_; }
-    std::wstring GetTitle() const override { return WideFromNSString(WindowTitle(document_)); }
-    bool IsModified() const override { return document_.IsModified(); }
-    classic_notepad::macos::MacAutomationDocumentMetadata GetDocumentMetadata() const override
-    {
-        classic_notepad::macos::MacAutomationDocumentMetadata metadata;
-        metadata.path = document_.Path();
-        metadata.displayName = document_.DisplayName();
-        metadata.hasPath = document_.HasPath();
-        metadata.encoding = classic_notepad::FormatEncoding(document_.Encoding());
-        metadata.lineEnding = classic_notepad::FormatLineEnding(document_.LineEnding());
-        metadata.saveLineEnding = classic_notepad::FormatLineEnding(document_.SaveLineEnding());
-        return metadata;
-    }
-    std::wstring GetStatusText() const override
-    {
-        std::size_t line = 1;
-        std::size_t column = 1;
-        const std::size_t caret = std::min(selection_.start, text_.size());
-        for (std::size_t index = 0; index < caret; ++index) {
-            if (text_[index] == L'\n') {
-                ++line;
-                column = 1;
-            } else if (text_[index] != L'\r') {
-                ++column;
-            }
-        }
-        std::wstring status = L"Ln " + std::to_wstring(line) + L", Col " + std::to_wstring(column) + L"  ";
-        status += classic_notepad::FormatCharacterCount(classic_notepad::CountStatusCharacters(text_));
-        status += L"  ";
-        status += classic_notepad::FormatLineEnding(document_.LineEnding());
-        status += L"  ";
-        status += classic_notepad::FormatEncoding(document_.Encoding());
-        return status;
-    }
-    classic_notepad::macos::MacAutomationSelection GetSelection() const override { return selection_; }
-    void SetSelection(std::size_t start, std::size_t end) override
-    {
-        start = std::min(start, text_.size());
-        end = std::min(end, text_.size());
-        if (end < start) {
-            end = start;
-        }
-        selection_ = {start, end};
-    }
-    void SelectAll() override { selection_ = {0, text_.size()}; }
-    void Undo() override
-    {
-        if (!undoText_.has_value()) {
-            return;
-        }
-        text_ = *undoText_;
-        undoText_.reset();
-        selection_ = {text_.size(), text_.size()};
-        document_.SetModified(true);
-    }
-    void DeleteSelection() override
-    {
-        if (selection_.end <= selection_.start) {
-            return;
-        }
-        PushUndo();
-        text_.erase(selection_.start, selection_.end - selection_.start);
-        selection_.end = selection_.start;
-        document_.SetModified(true);
-    }
-    void DeleteForward() override
-    {
-        if (selection_.end > selection_.start) {
-            DeleteSelection();
-            return;
-        }
-        if (selection_.start >= text_.size()) {
-            return;
-        }
-        PushUndo();
-        text_.erase(selection_.start, 1);
-        document_.SetModified(true);
-    }
-    bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool searchDown) override
-    {
-        findText_ = text;
-        selection_ = searchDown ? classic_notepad::macos::MacAutomationSelection{0, 0}
-            : classic_notepad::macos::MacAutomationSelection{text_.size(), text_.size()};
-        return FindNext(matchCase, wholeWord, searchDown);
-    }
-    bool FindNext(bool matchCase, bool wholeWord, bool searchDown) override
-    {
-        if (findText_.empty()) {
-            return false;
-        }
-        const std::wstring haystack = matchCase ? text_ : LowercaseCopy(text_);
-        const std::wstring needle = matchCase ? findText_ : LowercaseCopy(findText_);
-        if (searchDown) {
-            std::size_t start = selection_.end;
-            for (;;) {
-                const std::size_t found = haystack.find(needle, start);
-                if (found == std::wstring::npos) {
-                    return false;
-                }
-                if (!wholeWord || IsWholeWordMatch(text_, found, needle.size())) {
-                    selection_ = {found, found + needle.size()};
-                    return true;
-                }
-                start = found + 1U;
-            }
-        }
-
-        std::size_t start = selection_.start;
-        while (start <= haystack.size()) {
-            const std::size_t found = haystack.rfind(needle, start == 0U ? 0U : start - 1U);
-            if (found == std::wstring::npos) {
-                return false;
-            }
-            if (!wholeWord || IsWholeWordMatch(text_, found, needle.size())) {
-                selection_ = {found, found + needle.size()};
-                return true;
-            }
-            if (found == 0U) {
-                return false;
-            }
-            start = found;
-        }
-        return false;
-    }
-    bool Replace(const std::wstring& text, const std::wstring& replacement, bool matchCase, bool wholeWord, bool searchDown) override
-    {
-        bool selectedMatch = false;
-        if (selection_.end > selection_.start && selection_.end <= text_.size()) {
-            const std::wstring selected = text_.substr(selection_.start, selection_.end - selection_.start);
-            selectedMatch = matchCase ? selected == text : LowercaseCopy(selected) == LowercaseCopy(text);
-            if (selectedMatch && wholeWord) {
-                selectedMatch = IsWholeWordMatch(text_, selection_.start, text.size());
-            }
-        }
-        if (!selectedMatch && !Find(text, matchCase, wholeWord, searchDown)) {
-            return false;
-        }
-        InsertText(replacement);
-        return true;
-    }
-    std::size_t ReplaceAll(const std::wstring& text, const std::wstring& replacement, bool matchCase, bool wholeWord) override
-    {
-        if (text.empty()) {
-            return 0;
-        }
-        const std::wstring haystack = matchCase ? text_ : LowercaseCopy(text_);
-        const std::wstring needle = matchCase ? text : LowercaseCopy(text);
-        std::wstring result;
-        std::size_t count = 0;
-        std::size_t cursor = 0;
-        while (cursor < text_.size()) {
-            const std::size_t found = haystack.find(needle, cursor);
-            if (found == std::wstring::npos) {
-                result += text_.substr(cursor);
-                break;
-            }
-            if (wholeWord && !IsWholeWordMatch(text_, found, text.size())) {
-                result += text_.substr(cursor, found - cursor + 1U);
-                cursor = found + 1U;
-                continue;
-            }
-            result += text_.substr(cursor, found - cursor);
-            result += replacement;
-            cursor = found + text.size();
-            ++count;
-        }
-        if (count > 0U) {
-            PushUndo();
-            text_ = result;
-            selection_ = {text_.size(), text_.size()};
-            document_.SetModified(true);
-        }
-        return count;
-    }
-    bool GoToLine(long long lineNumber, std::wstring& errorMessage) override
-    {
-        const std::size_t lineCount = CountLines(text_);
-        if (lineNumber < 1 || static_cast<std::size_t>(lineNumber) > lineCount) {
-            errorMessage = L"Line number must be between 1 and " + std::to_wstring(lineCount) + L".";
-            return false;
-        }
-        std::size_t position = 0;
-        for (long long line = 1; line < lineNumber && position < text_.size(); ++position) {
-            if (text_[position] == L'\n') {
-                ++line;
-            }
-        }
-        selection_ = {position, position};
-        return true;
-    }
-    void InsertTimeDate() override { InsertText(BuildTimeDate()); }
-    void SetWordWrap(bool enabled) override { wordWrap_ = enabled; }
-    bool GetWordWrap() const override { return wordWrap_; }
-    void SetStatusBarVisible(bool visible) override { statusBarVisible_ = visible; }
-    bool GetStatusBarVisible() const override { return statusBarVisible_; }
-    bool SetFont(const std::wstring& font, std::wstring& errorMessage) override
-    {
-        if (font.empty()) {
-            errorMessage = L"Font description cannot be empty.";
-            return false;
-        }
-        fontDescription_ = font;
-        return true;
-    }
-    std::wstring GetFont() const override { return fontDescription_; }
-    classic_notepad::macos::MacAutomationPageMargins GetPageMargins() const override { return margins_; }
-    bool SetPageMargins(const classic_notepad::macos::MacAutomationPageMargins& margins, std::wstring& errorMessage) override
-    {
-        (void)errorMessage;
-        margins_ = margins;
-        return true;
-    }
-    bool PrintToTestSink(const std::wstring& path, std::wstring& errorMessage) const override
-    {
-        std::vector<std::uint8_t> bytes;
-        if (!classic_notepad::EncodeTextBytes(BuildPrintSinkText(fontDescription_, margins_, text_), classic_notepad::TextEncoding::Utf8NoBom, bytes, errorMessage)) {
-            return false;
-        }
-        return classic_notepad::WriteFileBytesAtomically(path, bytes, errorMessage);
-    }
-    classic_notepad::macos::MacAutomationAppearance GetAppearance() const override { return appearance_; }
-    void SetAppearanceTheme(classic_notepad::AppearanceTheme theme) override { ApplyTheme(theme); }
-    classic_notepad::SpellCapability SpellCheckCapability() const override { return spellingCapability_; }
-    std::wstring SpellCheckLanguage() const override { return WideFromUtf8(spellingLanguage_); }
-    std::vector<classic_notepad::macos::MacAutomationSpellingIssue> CheckSpelling(const std::wstring& text) const override
-    {
-        (void)text;
-        return {};
-    }
-    std::vector<std::wstring> SuggestSpelling(const std::wstring& word, std::size_t limit) const override
-    {
-        (void)word;
-        (void)limit;
-        return {};
-    }
-    bool IgnoreSpelling(const std::wstring& word, std::wstring& errorMessage) override
-    {
-        (void)errorMessage;
-        (void)word;
-        return true;
-    }
-    bool AddSpelling(const std::wstring& word, bool dryRun, std::wstring& errorMessage) override
-    {
-        (void)errorMessage;
-        (void)word;
-        (void)dryRun;
-        return true;
-    }
-
-private:
-    void PushUndo() { undoText_ = text_; }
-    void ApplyTheme(classic_notepad::AppearanceTheme theme)
-    {
-        appearance_.theme = theme;
-        appearance_.darkMode = theme == classic_notepad::AppearanceTheme::Dark;
-        appearance_.highContrast = false;
-        appearance_.effectiveAppearance = appearance_.darkMode ? L"dark" : L"light";
-    }
-    std::wstring BuildTimeDate() const
-    {
-        std::time_t now = std::time(nullptr);
-        std::tm localTime{};
-        localtime_r(&now, &localTime);
-        wchar_t buffer[128]{};
-        std::wcsftime(buffer, std::size(buffer), L"%H:%M %d/%m/%Y", &localTime);
-        return buffer;
-    }
-
-    Document document_;
-    std::wstring text_;
-    classic_notepad::macos::MacAutomationSelection selection_;
-    std::optional<std::wstring> undoText_;
-    std::wstring findText_;
-    bool wordWrap_ = false;
-    bool statusBarVisible_ = true;
-    std::wstring fontDescription_ = L"Menlo 13";
-    classic_notepad::macos::MacAutomationPageMargins margins_;
-    classic_notepad::macos::MacAutomationAppearance appearance_;
-    classic_notepad::SpellCapability spellingCapability_ = classic_notepad::SpellCapability::MissingDictionary;
-    std::string spellingLanguage_;
-};
-
 namespace classic_notepad::macos {
 
 int ClassicNotepadMacApp::Run(int argc, char* argv[])
 {
+    // Shared search and spelling classify non-ASCII letters through wctype.
+    std::setlocale(LC_CTYPE, "UTF-8");
     bool automationMode = false;
     bool automationVisible = false;
     for (int index = 1; index < argc; ++index) {
@@ -2080,14 +1775,9 @@ int ClassicNotepadMacApp::Run(int argc, char* argv[])
     }
 
     @autoreleasepool {
-        if (automationMode && !automationVisible) {
-            HeadlessMacAutomationHost host(initialPath_);
-            MacAutomationController controller(host);
-            return controller.Run();
-        }
-
         NSApplication* application = [NSApplication sharedApplication];
-        [application setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [application setActivationPolicy:automationMode && !automationVisible ?
+            NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
 
         ClassicNotepadMacDelegate* delegate = [[ClassicNotepadMacDelegate alloc]
             initWithInitialPath:initialPath_
@@ -2097,6 +1787,8 @@ int ClassicNotepadMacApp::Run(int argc, char* argv[])
         if (automationMode) {
             [application finishLaunching];
             MacAutomationDelegateHost host(delegate);
+            // AppKit can deliver didFinishLaunching on the first event pump.
+            host.PumpEvents();
             MacAutomationController controller(host);
             return controller.Run();
         }

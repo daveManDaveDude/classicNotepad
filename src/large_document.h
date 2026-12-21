@@ -41,6 +41,7 @@ struct LargeDocumentOriginalPiece {
 struct LargeDocumentLineColumn {
     std::uint64_t line = 0;
     std::uint64_t column = 0;
+    std::uint64_t visualColumn = 0; // Eight-column tab stops.
 };
 
 struct LargeDocumentMatch {
@@ -102,6 +103,11 @@ public:
         std::uint64_t& start,
         std::uint64_t& contentEnd,
         std::uint64_t& nextLineStart,
+        std::wstring& errorMessage) const;
+    // Seek within one logical line without decoding its off-screen prefix.
+    // A column within a tab or surrogate pair resolves to its leading edge.
+    bool SeekVisualColumn(std::uint64_t lineStart, std::uint64_t contentEnd,
+        std::uint64_t wanted, std::uint64_t& position, std::uint64_t& column,
         std::wstring& errorMessage) const;
 
     // Reads no more than maxCharacters.  This is intentionally bounded and

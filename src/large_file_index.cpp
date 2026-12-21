@@ -62,6 +62,37 @@ bool LargeFilePieceBuilder::Consume(
             valid_ = false;
             return false;
         }
+        // A run of printable ASCII has a constant width for every tab
+        // residue. Consume it as a span instead of updating eight counters
+        // per byte on long lines. The first scalar above handles pending CR,
+        // scalar validation, and the start of each new piece.
+        if (encoding_ != LargeFileEncoding::Utf8 || bytes[index] < 0x20U ||
+            bytes[index] > 0x7EU || !pieceHasCharacters_) continue;
+        const auto limit = std::min<std::uint64_t>({size - index - 1U,
+            maximumPieceBytes_ - pieceByteLength_, maximumPieceCharacters_ - pieceCharacterLength_});
+        std::size_t count = 0;
+        while (count < limit && bytes[index + count + 1U] >= 0x20U &&
+            bytes[index + count + 1U] <= 0x7EU) ++count;
+        if (count == 0U) continue;
+        index += count;
+        piecePreviousCodeUnit_ = pieceLastCharacter_ = bytes[index];
+        pieceByteLength_ += count;
+        pieceCharacterLength_ += count;
+        pieceDisplayedCharacterCount_ += count;
+        characterCount_ += count;
+        safeOffset_ += count;
+        auto& width = pieceWidthSummary_;
+        if (pieceWidthPrefixOpen_) {
+            for (std::size_t i = 0; i < width.prefixColumns.size(); ++i) {
+                width.prefixColumns[i] += count;
+                width.prefixResidues[i] = static_cast<std::uint8_t>((width.prefixResidues[i] + count) % 8U);
+            }
+        }
+        width.suffixColumns += count;
+        width.suffixResidue = static_cast<std::uint8_t>(width.suffixColumns % 8U);
+        width.maximumLineColumns = std::max(width.maximumLineColumns, width.suffixColumns);
+        if ((pieceByteLength_ == maximumPieceBytes_ || pieceCharacterLength_ == maximumPieceCharacters_) &&
+            !FlushPiece(completedPieces)) return false;
     }
     nextOffset_ = fileOffset + static_cast<std::uint64_t>(size);
     return true;
@@ -197,8 +228,25 @@ bool LargeFilePieceBuilder::FeedScalar(
     return true;
 }
 
+LineEndingAnalysis LargeFilePieceBuilder::LineEndings() const
+{
+    return AnalyzeLineEndingCounts(crlfCount_, lfCount_, crCount_);
+}
+
 void LargeFilePieceBuilder::FeedCodeUnit(wchar_t character)
 {
+    if (character == L'\r') {
+        ++crCount_;
+    } else if (character == L'\n') {
+        if (previousWasCr_) {
+            --crCount_;
+            ++crlfCount_;
+        } else {
+            ++lfCount_;
+        }
+    }
+    previousWasCr_ = character == L'\r';
+
     ++pieceDisplayedCharacterCount_;
     if (pieceHasPreviousCodeUnit_ &&
         ((piecePreviousCodeUnit_ == L'\r' && character == L'\n') ||

@@ -189,6 +189,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    # Platform-specific skip decorators run as the test modules are imported.
+    os.environ["CLASSIC_NOTEPAD_AUTOMATION_PLATFORM"] = args.platform
     test_dir = Path(__file__).resolve().parent
     repo_root = test_dir.parents[1]
     manifest_path = Path(args.manifest).resolve() if args.manifest else test_dir / MANIFEST_NAME
@@ -217,7 +219,6 @@ def main() -> int:
     temp_root = repo_root / "build" / "automation-tests"
     temp_root.mkdir(parents=True, exist_ok=True)
     os.environ["CLASSIC_NOTEPAD_AUTOMATION_BINARY"] = str(binary)
-    os.environ["CLASSIC_NOTEPAD_AUTOMATION_PLATFORM"] = args.platform
     os.environ["CLASSIC_NOTEPAD_AUTOMATION_TEMP_ROOT"] = str(temp_root)
     if args.visible:
         os.environ["CLASSIC_NOTEPAD_AUTOMATION_VISIBLE"] = "1"

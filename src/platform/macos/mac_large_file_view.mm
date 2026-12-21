@@ -1,200 +1,156 @@
 #include "mac_large_file_view.h"
 
-#include "encoding.h"
-#include "large_document.h"
-#include "line_endings.h"
+#include "editor_text_semantics.h"
+#include "mac_file_io.h"
+#include "mac_text.h"
+#include "spell_text_utils.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cerrno>
-#include <cstring>
-#include <cwctype>
-#include <limits>
-#include <memory>
-#include <mutex>
-#include <thread>
+#include <filesystem>
+#include <future>
+#include <map>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+using namespace classic_notepad;
+using namespace classic_notepad::macos;
 
 namespace {
-constexpr std::size_t kInitialScanBytes = 1024U * 1024U;
-constexpr std::size_t kIndexChunkBytes = 8U * 1024U * 1024U;
-constexpr std::uint64_t kTargetPieceBytes = 64ULL * 1024ULL;
-constexpr std::uint64_t kMaximumRenderedLine = 64ULL * 1024ULL;
-constexpr std::uint64_t kClipboardLimit = 16ULL * 1024ULL * 1024ULL;
-constexpr std::uint64_t kActivationThreshold = 48ULL * 1024ULL * 1024ULL;
+using Offset = std::uint64_t;
+constexpr Offset kActivationThreshold = 48ULL * 1024ULL * 1024ULL;
+constexpr CGFloat kLeft = 6;
+constexpr CGFloat kTop = 4;
+bool operationInProgress = false; // Main thread, while pumping a modal session.
 
-std::uint64_t NowMilliseconds()
+Offset NowMilliseconds()
 {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::string Utf8Path(const std::wstring& path)
+// Keep the document modal until the operation has finished. Only the worker
+// touches its candidate, and the caller publishes the result on the main thread.
+template<typename Action>
+bool RunOperation(NSString* title, Action work, std::wstring& error)
 {
-    if (path.empty()) return {};
-    NSString* value = [[NSString alloc] initWithBytes:path.data() length:path.size() * sizeof(wchar_t)
-        encoding:NSUTF32LittleEndianStringEncoding];
-    return value == nil ? std::string() : std::string([value fileSystemRepresentation]);
-}
-
-NSString* StringFromUtf16Units(const std::wstring& units)
-{
-    if (units.empty()) return @"";
-    std::vector<unichar> characters;
-    characters.reserve(units.size());
-    for (wchar_t character : units) characters.push_back(static_cast<unichar>(character));
-    return [[NSString alloc] initWithCharacters:characters.data() length:characters.size()];
-}
-
-std::wstring Utf16UnitsFromString(NSString* string)
-{
-    if (string == nil || [string length] == 0) return {};
-    std::vector<unichar> characters([string length]);
-    [string getCharacters:characters.data() range:NSMakeRange(0, characters.size())];
-    std::wstring result;
-    result.reserve(characters.size());
-    for (unichar character : characters) result.push_back(static_cast<wchar_t>(character));
-    return result;
-}
-
-std::wstring PlatformWideFromUtf16(const std::wstring& units)
-{
-    std::wstring result;
-    result.reserve(units.size());
-    for (std::size_t i = 0; i < units.size(); ++i) {
-        const std::uint32_t first = static_cast<std::uint32_t>(units[i]);
-        if (first >= 0xD800U && first <= 0xDBFFU && i + 1 < units.size()) {
-            const std::uint32_t second = static_cast<std::uint32_t>(units[i + 1]);
-            if (second >= 0xDC00U && second <= 0xDFFFU) {
-                result.push_back(static_cast<wchar_t>(0x10000U + ((first - 0xD800U) << 10U) + second - 0xDC00U));
-                ++i;
-                continue;
+    using namespace std::chrono_literals;
+    error.clear();
+    try {
+        NSProgress* progress = [NSProgress discreteProgressWithTotalUnitCount:-1];
+        // Only the worker observes cancellation. A late click must never hide
+        // a committed save or a recovery path returned by a failed rename.
+        bool cancelled = false;
+        auto result = std::async(std::launch::async, [&] {
+            @autoreleasepool {
+                return work([&] {
+                    if (progress.cancelled) cancelled = true;
+                    return cancelled;
+                });
             }
+        });
+        if (result.wait_for(150ms) != std::future_status::ready && NSApp.keyWindow) {
+            NSPanel* panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 340, 60)
+                styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO] autorelease];
+            panel.title = title;
+            NSProgressIndicator* indicator = [[[NSProgressIndicator alloc]
+                initWithFrame:NSMakeRect(20, 20, 198, 20)] autorelease];
+            [panel.contentView addSubview:indicator];
+            [indicator startAnimation:nil];
+            NSButton* cancel = [NSButton buttonWithTitle:@"Cancel" target:progress action:@selector(cancel)];
+            cancel.frame = NSMakeRect(230, 14, 94, 32);
+            cancel.keyEquivalent = @"\x1B";
+            [panel.contentView addSubview:cancel];
+            [panel center];
+            operationInProgress = true;
+            // Run the normal modal event loop so drawing, accessibility and
+            // the Cancel button keep working while the worker owns the data.
+            auto* pending = &result;
+            NSTimer* timer = [NSTimer timerWithTimeInterval:0.03 repeats:YES block:^(NSTimer*) {
+                if (progress.cancelled) cancel.enabled = NO;
+                if (NSApp.modalWindow == panel && pending->wait_for(0ms) == std::future_status::ready)
+                    [NSApp stopModal];
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSModalPanelRunLoopMode];
+            [NSApp runModalForWindow:panel];
+            [timer invalidate];
+            [indicator stopAnimation:nil];
+            [panel orderOut:nil];
+            operationInProgress = false;
         }
-        result.push_back(units[i]);
+        const bool succeeded = result.get();
+        if (cancelled) error.clear();
+        return succeeded;
+    } catch (const std::exception&) {
+        error = L"The large-file operation could not be completed.";
+        return false;
     }
-    return result;
 }
 
-std::wstring NormalizeInserted(NSString* text)
-{
-    // AppKit normally supplies LF for Return/paste. Preserve existing CRLF and
-    // lone CR while normalising lone LF to the editor's CRLF representation.
-    std::wstring source = Utf16UnitsFromString(text);
-    std::wstring result;
-    result.reserve(source.size() + 16U);
-    for (std::size_t index = 0; index < source.size(); ++index) {
-        if (source[index] == L'\r') {
-            result.push_back(L'\r');
-            if (index + 1U < source.size() && source[index + 1U] == L'\n') {
-                result.push_back(L'\n');
-                ++index;
-            }
-        } else if (source[index] == L'\n') {
-            result.push_back(L'\r');
-            result.push_back(L'\n');
-        } else {
-            result.push_back(source[index]);
+struct Row {
+    Offset line = 0;
+    Offset start = 0;
+    Offset end = 0;
+    Offset firstColumn = 0;
+    Offset originColumn = 0;
+    std::wstring text;
+    std::vector<Offset> columns;
+
+    Offset positionAt(Offset column) const
+    {
+        for (std::size_t i = 0; i < text.size();) {
+            const auto next = NextScalarBoundary(text, i);
+            if (column < (columns[i] + columns[next] + 1) / 2) return start + i;
+            i = next;
         }
+        return end;
     }
-    return result;
+};
+
+Offset ColumnAtX(CGFloat x, CGFloat width)
+{
+    return static_cast<Offset>(std::max<CGFloat>(0, floor((x - kLeft) / width + 0.5)));
 }
 
-NSCursor* SavingCursor()
+Offset RowAtY(CGFloat y, CGFloat height)
 {
-    static NSCursor* cursor = nil;
-    if (cursor == nil) {
-        NSImage* image = [NSImage imageWithSystemSymbolName:@"progress.indicator"
-                                  accessibilityDescription:@"Saving"];
-        cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(8.0, 8.0)];
-    }
-    return cursor;
+    return static_cast<Offset>(std::max<CGFloat>(0, floor((y - kTop) / height)));
 }
 
-std::uint64_t VisualColumnForUnits(const std::wstring& text, std::uint64_t unitCount)
+void ReportError(const std::wstring& error, NSWindow* window)
 {
-    std::uint64_t column = 0;
-    const std::uint64_t end = std::min<std::uint64_t>(unitCount, text.size());
-    for (std::uint64_t index = 0; index < end; ++index) {
-        column += text[static_cast<std::size_t>(index)] == L'\t' ? 8U - (column % 8U) : 1U;
-    }
-    return column;
+    if (error.empty() || !window || window.attachedSheet) { NSBeep(); return; }
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = @"Classic Notepad";
+    alert.informativeText = StringFromUnits(EditorUnits(error));
+    [alert beginSheetModalForWindow:window completionHandler:nil];
 }
-
-std::uint64_t UnitOffsetForVisualColumn(const std::wstring& text, std::uint64_t wanted)
-{
-    std::uint64_t column = 0;
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        const std::uint64_t advance = text[index] == L'\t' ? 8U - (column % 8U) : 1U;
-        if (wanted < column + (advance + 1U) / 2U) return static_cast<std::uint64_t>(index);
-        column += advance;
-    }
-    return static_cast<std::uint64_t>(text.size());
-}
-
-bool IsWordUnit(wchar_t character)
-{
-    return std::iswalnum(static_cast<wint_t>(character)) != 0 || character == L'_';
-}
-}
+} // namespace
 
 @implementation MacLargeFileView {
-    std::wstring _path;
-    int _fd;
-    const std::uint8_t* _mapping;
-    std::uint64_t _fileSize;
-    classic_notepad::LargeFileEncoding _encoding;
-    std::uint64_t _dataOffset;
-    std::unique_ptr<classic_notepad::LargeDocument> _document;
-    std::unique_ptr<classic_notepad::LargeFileLineScanner> _scanner;
-    std::mutex _mutex;
-    std::thread _indexThread;
-    std::atomic<bool> _cancel;
-    std::atomic<bool> _indexingComplete;
-    std::atomic<bool> _encodingValid;
-    std::atomic<std::uint64_t> _indexedBytes;
-    std::atomic<std::uint64_t> _lineCount;
-    std::atomic<std::uint64_t> _characterCount;
-    std::atomic<std::uint64_t> _maximumLineColumns;
-    std::atomic<std::uint64_t> _firstUsableMs;
-    std::atomic<std::uint64_t> _firstPaintMs;
-    std::atomic<std::uint64_t> _fullIndexMs;
-    std::uint64_t _startedMs;
-    std::uint64_t _appendedByte;
-    std::uint64_t _appendedCharacter;
-    std::uint64_t _appendedBreaks;
-    std::uint64_t _scannedOffset;
-    std::uint64_t _selectionStart;
-    std::uint64_t _selectionEnd;
-    std::uint64_t _selectionAnchor;
-    std::uint64_t _caret;
-    std::uint64_t _preferredColumn;
-    BOOL _dragging;
-    BOOL _wordWrap;
-    std::uint64_t _contextWordStart;
-    std::uint64_t _contextWordEnd;
+    MappedFile _file;
+    Offset _startedMs, _firstUsableMs, _firstPaintMs, _fullIndexMs;
+    Offset _anchor, _caret, _preferredColumn;
+    BOOL _dragging, _wordWrap, _refreshing;
+    Offset _wrapColumns;
+    // Extra rows for measured logical lines. No strings or glyphs are kept.
+    std::map<Offset, Offset> _continuations;
     NSFont* _font;
-    CGFloat _lineHeight;
-    CGFloat _characterWidth;
-    NSTimer* _progressTimer;
+    CGFloat _lineHeight, _characterWidth;
+    SpellingContextTarget _context;
+    Offset _layoutVersion;
 }
 
-+ (BOOL)shouldUseForPath:(const std::wstring&)path size:(std::uint64_t&)size error:(std::wstring&)error
++ (BOOL)operationInProgress { return operationInProgress; }
+
++ (BOOL)shouldUseForPath:(const std::wstring&)path size:(Offset&)size error:(std::wstring&)error
 {
-    struct stat info {};
-    const std::string native = Utf8Path(path);
-    if (native.empty() || stat(native.c_str(), &info) != 0 || info.st_size < 0) {
-        error = L"The file size could not be determined.";
+    std::error_code ec;
+    size = std::filesystem::file_size(std::filesystem::path(path), ec);
+    if (ec) {
         size = 0;
+        error = L"The file size could not be determined.";
         return NO;
     }
-    size = static_cast<std::uint64_t>(info.st_size);
     error.clear();
     return size >= kActivationThreshold;
 }
@@ -203,12 +159,8 @@ bool IsWordUnit(wchar_t character)
 {
     self = [super initWithFrame:frame];
     if (self) {
-        _fd = -1;
-        _mapping = nullptr;
-        _encoding = classic_notepad::LargeFileEncoding::Utf8;
-        _font = [[NSFont userFixedPitchFontOfSize:13.0] retain];
-        _lineHeight = ceil([_font ascender] - [_font descender] + [_font leading]) + 2.0;
-        _characterWidth = ceil([@"M" sizeWithAttributes:@{NSFontAttributeName:_font}].width);
+        _layoutVersion = 1;
+        [self setEditorFont:[NSFont userFixedPitchFontOfSize:13]];
         [self setAccessibilityElement:YES];
         [self setAccessibilityRole:NSAccessibilityTextAreaRole];
         [self setAccessibilityLabel:@"Large document editor"];
@@ -225,447 +177,725 @@ bool IsWordUnit(wchar_t character)
 - (void)viewDidMoveToSuperview
 {
     [super viewDidMoveToSuperview];
-    NSClipView* clip=self.enclosingScrollView.contentView;
-    if(clip!=nil){[clip setPostsBoundsChangedNotifications:YES];
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:NSViewBoundsDidChangeNotification object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(clipBoundsChanged:) name:NSViewBoundsDidChangeNotification object:clip];}
+    NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self];
+    NSClipView* clip = self.enclosingScrollView.contentView;
+    if (!clip) return;
+    clip.postsBoundsChangedNotifications = YES;
+    clip.postsFrameChangedNotifications = YES;
+    [center addObserver:self selector:@selector(clipBoundsChanged:) name:NSViewBoundsDidChangeNotification object:clip];
+    [center addObserver:self selector:@selector(clipBoundsChanged:) name:NSViewFrameDidChangeNotification object:clip];
+    [self refreshFrame];
 }
 
 - (void)clipBoundsChanged:(NSNotification*)notification
 {
-    (void)notification;
+    if (_refreshing || !_file.document) return;
+    ++_layoutVersion;
+    [self refreshFrame];
     [self setNeedsDisplayInRect:self.visibleRect];
-}
-
-- (BOOL)copyBytes:(std::uint64_t)offset length:(std::size_t)length output:(std::vector<std::uint8_t>&)bytes
-{
-    bytes.clear();
-    if (_mapping == nullptr || offset > _fileSize || length > _fileSize - offset) return NO;
-    bytes.assign(_mapping + static_cast<std::size_t>(offset), _mapping + static_cast<std::size_t>(offset) + length);
-    return YES;
-}
-
-- (wchar_t)boundaryCharacter:(std::uint64_t)offset
-{
-    if (offset >= _fileSize) return 0;
-    if (_encoding == classic_notepad::LargeFileEncoding::Utf16Le) {
-        if (offset + 1 >= _fileSize) return 0;
-        const wchar_t c = static_cast<wchar_t>(_mapping[offset] | (static_cast<std::uint16_t>(_mapping[offset + 1]) << 8U));
-        return c == L'\r' || c == L'\n' ? c : wchar_t(1);
-    }
-    const wchar_t c = static_cast<wchar_t>(_mapping[offset]);
-    return c == L'\r' || c == L'\n' ? c : wchar_t(1);
-}
-
-- (BOOL)appendPieceToByte:(std::uint64_t)endByte character:(std::uint64_t)endCharacter breaks:(std::uint64_t)breaks error:(std::wstring&)error
-{
-    if (endByte <= _appendedByte) return YES;
-    const std::uint64_t unit = _encoding == classic_notepad::LargeFileEncoding::Utf16Le ? 2 : 1;
-    classic_notepad::LargeDocumentOriginalPiece piece{
-        _appendedByte, endByte - _appendedByte, endCharacter - _appendedCharacter, breaks - _appendedBreaks,
-        [self boundaryCharacter:_appendedByte], [self boundaryCharacter:endByte - unit], true};
-    std::vector<classic_notepad::LargeDocumentOriginalPiece> pieces{piece};
-    std::lock_guard<std::mutex> lock(_mutex);
-    if (!_document) {
-        auto model = std::make_unique<classic_notepad::LargeDocument>(_encoding,
-            [self](std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>& bytes) {
-                return [self copyBytes:offset length:length output:bytes] == YES;
-            });
-        if (!model->Initialize(pieces, error)) return NO;
-        _document = std::move(model);
-    } else if (!_document->AppendOriginalPieces(pieces, error)) return NO;
-    _appendedByte = endByte;
-    _appendedCharacter = endCharacter;
-    _appendedBreaks = breaks;
-    _characterCount.store(endCharacter);
-    _lineCount.store(breaks + 1);
-    return YES;
-}
-
-- (BOOL)appendOffsets:(const std::vector<std::uint64_t>&)bytes characters:(const std::vector<std::uint64_t>&)characters before:(std::uint64_t)before tail:(BOOL)tail error:(std::wstring&)error
-{
-    if (bytes.size() != characters.size()) return NO;
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        if (bytes[i] >= _appendedByte + kTargetPieceBytes && ![self appendPieceToByte:bytes[i] character:characters[i] breaks:before + i + 1 error:error]) return NO;
-    }
-    if (!bytes.empty() && ![self appendPieceToByte:bytes.back() character:characters.back() breaks:before + bytes.size() error:error]) return NO;
-    if (tail && _appendedByte < _fileSize) {
-        const auto breaks = _scanner->CrlfCount() + _scanner->LfCount() + _scanner->CrCount();
-        if (![self appendPieceToByte:_fileSize character:_scanner->CharacterCount() breaks:breaks error:error]) return NO;
-    }
-    return YES;
-}
-
-- (BOOL)consumeOffset:(std::uint64_t)offset length:(std::size_t)length error:(std::wstring&)error
-{
-    std::vector<std::uint64_t> bytes, characters;
-    const auto before = _scanner->CrlfCount() + _scanner->LfCount() + _scanner->CrCount();
-    if (length && !_scanner->Consume(_mapping + static_cast<std::size_t>(offset), length, offset, bytes, &characters)) {
-        error = L"The large file contains invalid text encoding.";
-        return NO;
-    }
-    _scannedOffset = offset + length;
-    _indexedBytes.store(_scannedOffset);
-    _maximumLineColumns.store(_scanner->MaximumLineColumns());
-    return [self appendOffsets:bytes characters:characters before:before tail:NO error:error];
 }
 
 - (BOOL)openPath:(const std::wstring&)path error:(std::wstring&)error
 {
-    [self closeDocument];
-    _path = path;
-    const std::string native = Utf8Path(path);
-    _fd = open(native.c_str(), O_RDONLY | O_CLOEXEC);
-    struct stat info {};
-    if (_fd < 0 || fstat(_fd, &info) != 0 || info.st_size <= 0) { error = L"The large file could not be opened."; [self closeDocument]; return NO; }
-    _fileSize = static_cast<std::uint64_t>(info.st_size);
-    void* mapped = mmap(nullptr, static_cast<std::size_t>(_fileSize), PROT_READ, MAP_PRIVATE, _fd, 0);
-    if (mapped == MAP_FAILED) { _mapping = nullptr; error = L"The large file could not be memory mapped."; [self closeDocument]; return NO; }
-    _mapping = static_cast<const std::uint8_t*>(mapped);
-    madvise(const_cast<std::uint8_t*>(_mapping), static_cast<std::size_t>(_fileSize), MADV_SEQUENTIAL);
-    const auto detected = classic_notepad::DetectLargeFileEncoding(_mapping, static_cast<std::size_t>(std::min<std::uint64_t>(_fileSize, 4)));
-    if (detected.encoding == classic_notepad::LargeFileEncoding::Unsupported) { error = L"Large-file mode supports UTF-8/ASCII and UTF-16 LE with BOM."; [self closeDocument]; return NO; }
-    _encoding = detected.encoding; _dataOffset = detected.dataOffset; _appendedByte = _scannedOffset = _dataOffset;
-    _appendedCharacter = _appendedBreaks = _selectionStart = _selectionEnd = _selectionAnchor = _caret = 0;
-    _scanner = std::make_unique<classic_notepad::LargeFileLineScanner>(_encoding, _dataOffset);
-    _cancel.store(false); _indexingComplete.store(false); _encodingValid.store(true); _indexedBytes.store(_dataOffset);
-    _lineCount.store(1); _characterCount.store(0); _maximumLineColumns.store(0);
-    _firstUsableMs.store(0); _firstPaintMs.store(0); _fullIndexMs.store(0); _startedMs = NowMilliseconds();
-    const std::size_t initial = static_cast<std::size_t>(std::min<std::uint64_t>(kInitialScanBytes, _fileSize - _dataOffset));
-    if (![self consumeOffset:_dataOffset length:initial error:error] || !_document) { [self closeDocument]; return NO; }
-    _firstUsableMs.store(NowMilliseconds() - _startedMs);
+    _startedMs = NowMilliseconds();
+    MappedFile candidate;
+    if (!RunOperation(@"Opening document…", [&](const auto& shouldCancel) {
+        return LoadMappedFile(path, candidate, error, shouldCancel);
+    }, error)) return NO;
+    _file = std::move(candidate);
+    _fullIndexMs = NowMilliseconds() - _startedMs;
+    _firstUsableMs = _firstPaintMs = _anchor = _caret = _preferredColumn = 0;
+    _continuations.clear();
     [self refreshFrame];
-    _progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(indexProgress:) userInfo:nil repeats:YES];
-    _indexThread = std::thread([self] {
-        std::wstring workerError;
-        while (!_cancel.load() && _scannedOffset < _fileSize) {
-            const std::uint64_t offset = _scannedOffset;
-            const std::size_t length = static_cast<std::size_t>(std::min<std::uint64_t>(kIndexChunkBytes, _fileSize - offset));
-            if (![self consumeOffset:offset length:length error:workerError]) { _encodingValid.store(false); break; }
-        }
-        if (!_cancel.load() && _encodingValid.load()) {
-            std::vector<std::uint64_t> bytes, characters;
-            const auto before = _scanner->CrlfCount() + _scanner->LfCount() + _scanner->CrCount();
-            if (!_scanner->Finish(bytes, &characters) || ![self appendOffsets:bytes characters:characters before:before tail:YES error:workerError]) _encodingValid.store(false);
-            else {
-                _characterCount.store(_scanner->CharacterCount());
-                _lineCount.store(_scanner->CrlfCount() + _scanner->LfCount() + _scanner->CrCount() + 1);
-                _maximumLineColumns.store(_scanner->MaximumLineColumns());
-                _indexedBytes.store(_fileSize); _indexingComplete.store(true);
-            }
-        }
-        _fullIndexMs.store(NowMilliseconds() - _startedMs);
-    });
     return YES;
-}
-
-- (void)indexProgress:(NSTimer*)timer
-{
-    (void)timer;
-    [self refreshFrame]; [self setNeedsDisplay:YES];
-    [self.changeDelegate largeFileViewDidChange:self];
-    if (_indexingComplete.load() || !_encodingValid.load()) { [_progressTimer invalidate]; _progressTimer = nil; }
-}
-
-- (void)refreshFrame
-{
-    const CGFloat width = _wordWrap ? self.enclosingScrollView.contentSize.width
-        : std::max<CGFloat>(self.enclosingScrollView.contentSize.width, 12.0 + _maximumLineColumns.load() * _characterWidth);
-    const CGFloat height = std::max<CGFloat>(self.enclosingScrollView.contentSize.height, 8.0 + _lineCount.load() * _lineHeight);
-    [self setFrameSize:NSMakeSize(width, height)];
 }
 
 - (void)closeDocument
 {
-    [_progressTimer invalidate]; _progressTimer = nil; _cancel.store(true);
-    if (_indexThread.joinable()) _indexThread.join();
-    { std::lock_guard<std::mutex> lock(_mutex); _document.reset(); }
-    _scanner.reset();
-    if (_mapping) { munmap(const_cast<std::uint8_t*>(_mapping), static_cast<std::size_t>(_fileSize)); _mapping = nullptr; }
-    if (_fd >= 0) { close(_fd); _fd = -1; }
-    _fileSize = 0;
+    _file = {};
+    _continuations.clear();
 }
 
-- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; [self closeDocument]; [_font release]; [super dealloc]; }
+- (void)dealloc
+{
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_font release];
+    [super dealloc];
+}
+
+- (Offset)rowForLine:(Offset)line
+{
+    Offset row = line;
+    for (const auto& entry : _continuations) {
+        if (entry.first >= line) break;
+        row += entry.second;
+    }
+    return row;
+}
+
+- (Offset)lineForRow:(Offset)row
+{
+    for (const auto& entry : _continuations) {
+        if (entry.first >= row) break;
+        row -= std::min(row - entry.first, entry.second);
+    }
+    return std::min(row, [self lineCount] - 1);
+}
+
+- (void)measureLine:(Offset)line
+{
+    if (!_wordWrap || !_wrapColumns || _continuations.count(line)) return;
+    Offset start, end, next, position, width;
+    std::wstring error;
+    if (!_file.document->LineRange(line, start, end, next, error) || start == end ||
+        !_file.document->SeekVisualColumn(start, end, UINT64_MAX, position, width, error)) return;
+    if (width > _wrapColumns) _continuations[line] = (width - 1) / _wrapColumns;
+}
+
+- (void)refreshFrame
+{
+    if (!_file.document || _refreshing || !self.enclosingScrollView) return;
+    _refreshing = YES;
+    const NSSize size = self.enclosingScrollView.contentSize;
+    const Offset columns = std::max<CGFloat>(1, floor((size.width - 2 * kLeft) / _characterWidth));
+    if (_wrapColumns != columns) {
+        _wrapColumns = columns;
+        _continuations.clear();
+    }
+    if (_wordWrap && [self maximumLineColumns] > columns) {
+        const Offset first = [self topVisibleLine];
+        const Offset last = std::min([self lineCount], first + static_cast<Offset>(ceil(size.height / _lineHeight)) + 2);
+        for (Offset line = first; line < last; ++line) [self measureLine:line];
+    }
+    const CGFloat width = _wordWrap ? size.width :
+        std::max(size.width, 2 * kLeft + [self maximumLineColumns] * _characterWidth);
+    const CGFloat height = std::max(size.height, 2 * kTop + [self rowForLine:[self lineCount]] * _lineHeight);
+    if (width != self.frame.size.width || height != self.frame.size.height) {
+        [self setFrameSize:NSMakeSize(width, height)];
+    }
+    _refreshing = NO;
+}
+
+// Drawing, spelling, hit testing and selection share one bounded slice of a
+// line. Its column offsets are absolute, even far beyond the first 64 KiB.
+- (BOOL)readRow:(Offset)index into:(Row&)row
+{
+    if (!_file.document) return NO;
+    row.line = [self lineForRow:index];
+    const Offset continuation = index - [self rowForLine:row.line];
+    if (continuation && (!_wordWrap || !_continuations.count(row.line) || continuation > _continuations.at(row.line))) return NO;
+    Offset start, end, next;
+    std::wstring error;
+    if (!_file.document->LineRange(row.line, start, end, next, error)) return NO;
+    const NSRect visible = self.visibleRect;
+    row.originColumn = _wordWrap ? continuation * _wrapColumns : 0;
+    const Offset left = _wordWrap ? row.originColumn : ColumnAtX(NSMinX(visible), _characterWidth);
+    const Offset right = _wordWrap ? left + _wrapColumns : ColumnAtX(NSMaxX(visible), _characterWidth) + 2;
+    row.start = start;
+    if (left && !_file.document->SeekVisualColumn(start, end, left, row.start, row.firstColumn, error)) return NO;
+    const Offset count = std::min<Offset>({end - row.start, right - row.firstColumn + 1, 65536});
+    if (!_file.document->ReadRange(row.start, count, row.text, error)) return NO;
+    if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) row.text.pop_back();
+    Offset column = row.firstColumn;
+    row.columns.push_back(column);
+    for (std::size_t i = 0; i < row.text.size(); ++i) {
+        if (column >= right) {
+            row.text.resize(i);
+            break;
+        }
+        column += row.text[i] == L'\t' ? 8 - column % 8 : 1;
+        row.columns.push_back(column);
+    }
+    if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) {
+        row.text.pop_back();
+        row.columns.pop_back();
+    }
+    row.end = row.start + row.text.size();
+    return YES;
+}
+
+- (SpellingTextWindow)spellingWindowForRow:(const Row&)row
+{
+    SpellingTextWindow window;
+    window.revision = {1, _file.document->Generation(), _layoutVersion};
+    window.absoluteStart = row.start;
+    window.text = row.text;
+    std::wstring error;
+    wchar_t neighbor;
+    const bool left = row.start && _file.document->CharacterAt(row.start - 1, neighbor, error) &&
+        IsSpellingWordContinuationUnit(neighbor);
+    const bool right = row.end < [self characterCount] && _file.document->CharacterAt(row.end, neighbor, error) &&
+        IsSpellingWordContinuationUnit(neighbor);
+    SetSpellingEligibleBounds(window, left, right);
+    return window;
+}
 
 - (void)drawRect:(NSRect)dirtyRect
 {
-    [[NSColor textBackgroundColor] setFill]; NSRectFill(dirtyRect);
-    const NSRect visible = [self visibleRect];
-    const std::uint64_t firstLine = static_cast<std::uint64_t>(std::max<CGFloat>(0, floor(visible.origin.y / _lineHeight)));
-    const std::uint64_t lastLine = std::min<std::uint64_t>(_lineCount.load(), static_cast<std::uint64_t>(ceil(NSMaxY(visible) / _lineHeight)) + 1);
+    [[NSColor textBackgroundColor] setFill];
+    NSRectFill(dirtyRect);
+    if (!_file.document) return;
+    const NSRect visible = self.visibleRect;
+    const Offset first = RowAtY(NSMinY(visible), _lineHeight);
+    const Offset last = std::min([self rowForLine:[self lineCount]], RowAtY(NSMaxY(visible), _lineHeight) + 1);
     NSDictionary* attrs = @{NSFontAttributeName:_font, NSForegroundColorAttributeName:[NSColor textColor]};
-    const auto selStart = std::min(_selectionStart, _selectionEnd), selEnd = std::max(_selectionStart, _selectionEnd);
-    std::lock_guard<std::mutex> lock(_mutex);
-    if (!_document) return;
-    for (std::uint64_t line = firstLine; line < lastLine; ++line) {
-        std::uint64_t start = 0, end = 0, next = 0; std::wstring error;
-        if (!_document->LineRange(line, start, end, next, error)) break;
-        std::wstring units;
-        if (!_document->ReadRange(start, std::min<std::uint64_t>(end - start, kMaximumRenderedLine), units, error)) continue;
-        const CGFloat y = 4.0 + line * _lineHeight;
-        if (selEnd > start && selStart < end) {
-            const auto left = std::max(selStart, start) - start, right = std::min(selEnd, end) - start;
-            const auto leftColumn = VisualColumnForUnits(units, left);
-            const auto rightColumn = VisualColumnForUnits(units, right);
+    const auto selStart = [self selectionStart], selEnd = [self selectionEnd];
+    for (Offset index = first; index < last; ++index) {
+        Row row;
+        if (![self readRow:index into:row]) continue;
+        const CGFloat y = kTop + index * _lineHeight;
+        const auto x = [&](Offset offset) {
+            return kLeft + (static_cast<CGFloat>(row.columns[offset]) - row.originColumn) * _characterWidth;
+        };
+        if (selEnd > row.start && selStart < row.end) {
+            const CGFloat left = x(std::max(selStart, row.start) - row.start);
+            const CGFloat right = x(std::min(selEnd, row.end) - row.start);
             [[NSColor selectedTextBackgroundColor] setFill];
-            NSRectFill(NSMakeRect(6.0 + leftColumn * _characterWidth, y,
-                std::max<CGFloat>(2.0, (rightColumn-leftColumn) * _characterWidth), _lineHeight));
+            NSRectFill(NSMakeRect(left, y, std::max<CGFloat>(2, right - left), _lineHeight));
         }
-        NSString* lineString = StringFromUtf16Units(units);
-        [lineString drawAtPoint:NSMakePoint(6.0, y) withAttributes:attrs];
-
-        // Spell only the bounded visible row. This keeps checker input and
-        // underline geometry independent of total document size.
-        NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
-        NSInteger spellingOffset = 0;
-        while (spellingOffset < static_cast<NSInteger>(lineString.length)) {
-            NSRange misspelling = [checker checkSpellingOfString:lineString
-                                                     startingAt:spellingOffset
-                                                       language:[checker language]
-                                                           wrap:NO
-                                         inSpellDocumentWithTag:0
-                                                      wordCount:nil];
-            if (misspelling.location == NSNotFound) break;
-            const auto leftColumn = VisualColumnForUnits(units, misspelling.location);
-            const auto rightColumn = VisualColumnForUnits(units, misspelling.location + misspelling.length);
-            const CGFloat underlineY = y + _lineHeight - 2.0;
-            NSBezierPath* wave = [NSBezierPath bezierPath];
-            [wave setLineWidth:1.0];
-            BOOL up = YES;
-            [wave moveToPoint:NSMakePoint(6.0 + leftColumn * _characterWidth, underlineY)];
-            for (CGFloat x = 6.0 + leftColumn * _characterWidth + 2.0;
-                 x <= 6.0 + rightColumn * _characterWidth; x += 2.0) {
-                [wave lineToPoint:NSMakePoint(x, underlineY + (up ? -1.5 : 1.5))];
-                up = !up;
+        NSString* string = StringFromUnits(row.text);
+        for (std::size_t start = 0; start < row.text.size();) {
+            if (row.text[start] == L'\t') { ++start; continue; }
+            auto end = NextScalarBoundary(row.text, start);
+            if (_font.isFixedPitch && row.text[start] < 128) {
+                while (end < row.text.size() && row.text[end] < 128 && row.text[end] != L'\t') ++end;
             }
-            [[NSColor systemRedColor] setStroke];
-            [wave stroke];
-            spellingOffset = static_cast<NSInteger>(NSMaxRange(misspelling));
+            [[string substringWithRange:NSMakeRange(start, end - start)]
+                drawAtPoint:NSMakePoint(x(start), y) withAttributes:attrs];
+            start = end;
         }
-        if ([[self window] firstResponder] == self && _caret >= start && _caret <= end && _selectionStart == _selectionEnd) {
-            const auto caretColumn = VisualColumnForUnits(units, _caret - start);
-            [[NSColor textColor] setFill]; NSRectFill(NSMakeRect(6.0 + caretColumn*_characterWidth, y, 1.5, _lineHeight));
+
+        if (self.spellingEnabled && !row.text.empty()) {
+            const auto window = [self spellingWindowForRow:row];
+            NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
+            NSUInteger offset = window.eligibleStart;
+            while (offset < window.eligibleEnd) {
+                NSRange range = [checker checkSpellingOfString:string startingAt:offset language:checker.language
+                    wrap:NO inSpellDocumentWithTag:0 wordCount:nil];
+                if (range.location == NSNotFound || !range.length || range.location < offset ||
+                    NSMaxRange(range) > window.eligibleEnd) break;
+                offset = NSMaxRange(range);
+                const CGFloat underlineY = y + _lineHeight - 2;
+                NSBezierPath* wave = [NSBezierPath bezierPath];
+                [wave moveToPoint:NSMakePoint(x(range.location), underlineY)];
+                BOOL up = YES;
+                for (CGFloat point = x(range.location) + 2; point <= x(offset); point += 2) {
+                    [wave lineToPoint:NSMakePoint(point, underlineY + (up ? -1.5 : 1.5))];
+                    up = !up;
+                }
+                [[NSColor systemRedColor] setStroke];
+                [wave stroke];
+            }
+        }
+        if (self.window.firstResponder == self && _caret >= row.start && _caret <= row.end && _anchor == _caret) {
+            [[NSColor textColor] setFill];
+            NSRectFill(NSMakeRect(x(_caret - row.start), y, 1.5, _lineHeight));
         }
     }
-    std::uint64_t expected = 0;
-    _firstPaintMs.compare_exchange_strong(expected,
-        std::max<std::uint64_t>(1, NowMilliseconds() - _startedMs));
+    if (!_firstPaintMs) _firstPaintMs = std::max<Offset>(1, NowMilliseconds() - _startedMs);
 }
 
-- (BOOL)hitPoint:(NSPoint)point position:(std::uint64_t&)position
+- (BOOL)hitPoint:(NSPoint)point position:(Offset&)position
 {
-    const std::uint64_t line = std::min<std::uint64_t>(_lineCount.load()-1, static_cast<std::uint64_t>(std::max<CGFloat>(0, floor(point.y/_lineHeight))));
-    const std::uint64_t column = static_cast<std::uint64_t>(std::max<CGFloat>(0, floor((point.x-6.0+_characterWidth/2)/_characterWidth)));
-    std::lock_guard<std::mutex> lock(_mutex); std::wstring error; std::uint64_t start=0,end=0,next=0;
-    if (!_document || !_document->LineRange(line,start,end,next,error)) return NO;
-    std::wstring units;
-    if (!_document->ReadRange(start, std::min<std::uint64_t>(end-start, kMaximumRenderedLine), units, error)) return NO;
-    position = std::min(end, start + UnitOffsetForVisualColumn(units, column)); return YES;
+    Row row;
+    const Offset index = std::min(RowAtY(point.y, _lineHeight), [self rowForLine:[self lineCount]] - 1);
+    if (![self readRow:index into:row]) return NO;
+    position = row.positionAt(row.originColumn + ColumnAtX(point.x, _characterWidth));
+    return YES;
+}
+
+- (void)changed
+{
+    [self refreshFrame];
+    [self setNeedsDisplay:YES];
+    [self.changeDelegate largeFileViewDidChange:self];
+}
+
+- (void)revealCaret
+{
+    LargeDocumentLineColumn c;
+    std::wstring error;
+    if (!_file.document || !_file.document->PositionToLineColumn(_caret, c, error)) return;
+    [self refreshFrame];
+    Offset row = [self rowForLine:c.line];
+    _preferredColumn = c.visualColumn;
+    if (_wordWrap && _wrapColumns) {
+        [self measureLine:c.line];
+        auto entry = _continuations.find(c.line);
+        if (entry != _continuations.end()) {
+            const Offset extra = std::min(c.visualColumn / _wrapColumns, entry->second);
+            row += extra;
+            _preferredColumn -= extra * _wrapColumns;
+            [self refreshFrame];
+        }
+    }
+    [self scrollRectToVisible:NSMakeRect(kLeft + _preferredColumn * _characterWidth,
+        kTop + row * _lineHeight, 2, _lineHeight)];
+}
+
+- (void)moveTo:(Offset)position extend:(BOOL)extend
+{
+    std::wstring error;
+    if (![self setSelectionStart:extend ? _anchor : position end:position error:error]) NSBeep();
 }
 
 - (void)mouseDown:(NSEvent*)event
 {
-    [[self window] makeFirstResponder:self]; std::uint64_t position=0;
+    [self.window makeFirstResponder:self];
+    Offset position;
     if ([self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position]) {
-        const BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
-        if (!shift) _selectionAnchor = position;
-        _selectionStart = shift ? _selectionAnchor : position; _selectionEnd = _caret = position; _dragging = YES; [self setNeedsDisplay:YES];
+        _dragging = YES;
+        [self moveTo:position extend:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     }
 }
+
 - (void)mouseDragged:(NSEvent*)event
 {
-    if (!_dragging) return; std::uint64_t position=0;
+    if (!_dragging) return;
     [self autoscroll:event];
-    if ([self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position]) {
-        _selectionStart=_selectionAnchor; _selectionEnd=_caret=position; [self scrollCaretVisible]; [self changed];
-    }
+    Offset position;
+    if ([self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position])
+        [self moveTo:position extend:YES];
 }
-- (void)mouseUp:(NSEvent*)event { (void)event; _dragging=NO; [self changed]; }
+
+- (void)mouseUp:(NSEvent*)event { _dragging = NO; }
+
+// The same small neighborhood supplies movement and deletion. This also
+// handles CRLF and supplementary characters split across two pieces.
+- (TextUnitRange)adjacentRange:(BOOL)backward
+{
+    const auto start = _caret > 2 ? _caret - 2 : 0;
+    std::wstring units, error;
+    TextUnitRange range;
+    if (!_file.document->ReadRange(start, 4, units, error) ||
+        !CollapsedDeleteRange(units, _caret - start, backward, range)) return {_caret, _caret};
+    return {start + range.start, start + range.end};
+}
 
 - (void)moveHorizontal:(BOOL)right byWord:(BOOL)byWord extend:(BOOL)extend
 {
-    {
-        std::lock_guard<std::mutex> lock(_mutex); if (!_document) return;
-        std::uint64_t wanted=_caret;
-        if (!extend && _selectionStart!=_selectionEnd) {
-            wanted=right?std::max(_selectionStart,_selectionEnd):std::min(_selectionStart,_selectionEnd);
-        } else if (!byWord) {
-            if (right && wanted<_document->CharacterCount()) ++wanted; else if (!right && wanted) --wanted;
-        } else {
-            std::wstring error; wchar_t character=0;
-            if (right) {
-                while(wanted<_document->CharacterCount()&&_document->CharacterAt(wanted,character,error)&&IsWordUnit(character))++wanted;
-                while(wanted<_document->CharacterCount()&&_document->CharacterAt(wanted,character,error)&&!IsWordUnit(character))++wanted;
-            } else {
-                while(wanted&&_document->CharacterAt(wanted-1U,character,error)&&!IsWordUnit(character))--wanted;
-                while(wanted&&_document->CharacterAt(wanted-1U,character,error)&&IsWordUnit(character))--wanted;
+    Offset wanted = _caret;
+    if (!extend && _anchor != _caret) {
+        wanted = right ? [self selectionEnd] : [self selectionStart];
+    } else if (!byWord) {
+        const auto range = [self adjacentRange:!right];
+        wanted = right ? range.end : range.start;
+    } else {
+        bool skipWord = right;
+        std::wstring units, error;
+        while (right ? wanted < [self characterCount] : wanted > 0) {
+            const Offset start = right ? wanted : (wanted > 4096 ? wanted - 4096 : 0);
+            if (!_file.document->ReadRange(start, right ? 4096 : wanted - start, units, error) || units.empty()) break;
+            bool done = false;
+            for (std::size_t i = 0; i < units.size(); ++i) {
+                const auto c = units[right ? i : units.size() - i - 1];
+                if (IsWordCharacterUnit(c) != skipWord) {
+                    if (skipWord != right) { done = true; break; }
+                    skipWord = !skipWord;
+                }
+                if (right) ++wanted; else --wanted;
             }
+            if (done) break;
         }
-        _caret=wanted; if (extend) {_selectionStart=_selectionAnchor;_selectionEnd=wanted;} else _selectionStart=_selectionEnd=_selectionAnchor=wanted;
     }
-    [self scrollCaretVisible]; [self changed];
+    [self moveTo:wanted extend:extend];
 }
+
 - (void)moveVertical:(NSInteger)delta extend:(BOOL)extend
 {
-    {
-        std::lock_guard<std::mutex> lock(_mutex); if (!_document) return; std::wstring error; classic_notepad::LargeDocumentLineColumn c;
-        if (!_document->PositionToLineColumn(_caret,c,error)) return;
-        std::uint64_t target=c.line;
-        if(delta<0)target=static_cast<std::uint64_t>(-delta)>target?0U:target-static_cast<std::uint64_t>(-delta);
-        else target=std::min<std::uint64_t>(_document->LineCount()-1,target+static_cast<std::uint64_t>(delta));
-        std::uint64_t start=0,end=0,next=0; if (!_document->LineRange(target,start,end,next,error)) return;
-        _caret=std::min(end,start+_preferredColumn); if(extend){_selectionStart=_selectionAnchor;_selectionEnd=_caret;}else _selectionStart=_selectionEnd=_selectionAnchor=_caret;
+    const Offset preferred = _preferredColumn;
+    LargeDocumentLineColumn c;
+    std::wstring error;
+    if (!_file.document->PositionToLineColumn(_caret, c, error)) return;
+    Offset line = c.line, column = c.visualColumn - std::min(c.visualColumn, preferred);
+    const Offset width = _wordWrap ? _wrapColumns : 0;
+    for (NSInteger i = 0; i < std::abs(delta); ++i) {
+        if (width) [self measureLine:line];
+        if (delta < 0) {
+            if (width && column >= width) column -= width;
+            else if (line) {
+                --line;
+                if (width) [self measureLine:line];
+                column = width && _continuations.count(line) ? width * _continuations.at(line) : 0;
+            } else break;
+        } else {
+            if (width && _continuations.count(line) && column / width < _continuations.at(line)) column += width;
+            else if (line + 1 < [self lineCount]) { ++line; column = 0; }
+            else break;
+        }
     }
-    [self scrollCaretVisible]; [self changed];
+    Offset start, end, next, position, actual;
+    if (!_file.document->LineRange(line, start, end, next, error) ||
+        !_file.document->SeekVisualColumn(start, end, column + preferred, position, actual, error)) return;
+    [self moveTo:position extend:extend];
+    _preferredColumn = preferred;
 }
+
 - (void)moveEdge:(BOOL)end document:(BOOL)document extend:(BOOL)extend
 {
-    {
-        std::lock_guard<std::mutex> lock(_mutex); if(!_document)return; std::uint64_t wanted=0; std::wstring error;
-        if(document) wanted=end?_document->CharacterCount():0; else {classic_notepad::LargeDocumentLineColumn c;std::uint64_t s=0,e=0,n=0;if(!_document->PositionToLineColumn(_caret,c,error)||!_document->LineRange(c.line,s,e,n,error))return;wanted=end?e:s;}
-        _caret=wanted;if(extend){_selectionStart=_selectionAnchor;_selectionEnd=wanted;}else _selectionStart=_selectionEnd=_selectionAnchor=wanted;
+    Offset wanted = end ? [self characterCount] : 0;
+    if (!document) {
+        LargeDocumentLineColumn c;
+        Offset start, finish, next;
+        std::wstring error;
+        if (!_file.document->PositionToLineColumn(_caret, c, error) ||
+            !_file.document->LineRange(c.line, start, finish, next, error)) return;
+        wanted = end ? finish : start;
     }
-    [self scrollCaretVisible];[self changed];
+    [self moveTo:wanted extend:extend];
 }
 
 - (void)keyDown:(NSEvent*)event
 {
-    const NSEventModifierFlags flags=event.modifierFlags; const BOOL shift=(flags&NSEventModifierFlagShift)!=0; const BOOL command=(flags&NSEventModifierFlagCommand)!=0; const BOOL option=(flags&NSEventModifierFlagOption)!=0;
-    NSString* chars=event.charactersIgnoringModifiers; unichar c=chars.length?[chars characterAtIndex:0]:0;
-    if(command){ if(c=='a'){[self selectAll:nil];return;} if(c=='c'){[self copy:nil];return;} if(c=='x'){[self cut:nil];return;} if(c=='v'){[self paste:nil];return;} if(c=='z'){[self undo:nil];return;} if(c==NSUpArrowFunctionKey){[self moveEdge:NO document:YES extend:shift];return;} if(c==NSDownArrowFunctionKey){[self moveEdge:YES document:YES extend:shift];return;} return; }
-    switch(c){case NSLeftArrowFunctionKey:[self moveHorizontal:NO byWord:option extend:shift];return;case NSRightArrowFunctionKey:[self moveHorizontal:YES byWord:option extend:shift];return;case NSUpArrowFunctionKey:[self moveVertical:-1 extend:shift];return;case NSDownArrowFunctionKey:[self moveVertical:1 extend:shift];return;case NSHomeFunctionKey:[self moveEdge:NO document:NO extend:shift];return;case NSEndFunctionKey:[self moveEdge:YES document:NO extend:shift];return;case NSPageUpFunctionKey:[self moveVertical:-std::max<NSInteger>(1,self.visibleRect.size.height/_lineHeight) extend:shift];return;case NSPageDownFunctionKey:[self moveVertical:std::max<NSInteger>(1,self.visibleRect.size.height/_lineHeight) extend:shift];return;case NSDeleteCharacter:[self deleteBackward:nil];return;case NSDeleteFunctionKey:[self deleteForward:nil];return;case '\r':case '\n':[self insertText:@"\n" replacementRange:NSMakeRange(NSNotFound,0)];return;case '\t':[self insertText:@"\t" replacementRange:NSMakeRange(NSNotFound,0)];return;default:break;}
-    if((flags&(NSEventModifierFlagControl|NSEventModifierFlagOption))==0 && event.characters.length) [self insertText:event.characters replacementRange:NSMakeRange(NSNotFound,0)];
+    const auto flags = event.modifierFlags;
+    const BOOL shift = (flags & NSEventModifierFlagShift) != 0;
+    const BOOL command = (flags & NSEventModifierFlagCommand) != 0;
+    const BOOL option = (flags & NSEventModifierFlagOption) != 0;
+    NSString* chars = event.charactersIgnoringModifiers;
+    const unichar key = chars.length ? [chars characterAtIndex:0] : 0;
+    const NSInteger page = std::max<NSInteger>(1, self.visibleRect.size.height / _lineHeight);
+    switch (key) {
+    case NSLeftArrowFunctionKey:
+    case NSRightArrowFunctionKey:
+        if (command) [self moveEdge:key == NSRightArrowFunctionKey document:NO extend:shift];
+        else [self moveHorizontal:key == NSRightArrowFunctionKey byWord:option extend:shift];
+        return;
+    case NSUpArrowFunctionKey:
+    case NSDownArrowFunctionKey:
+        if (command) [self moveEdge:key == NSDownArrowFunctionKey document:YES extend:shift];
+        else [self moveVertical:key == NSDownArrowFunctionKey ? 1 : -1 extend:shift];
+        return;
+    case NSHomeFunctionKey: [self moveEdge:NO document:NO extend:shift]; return;
+    case NSEndFunctionKey: [self moveEdge:YES document:NO extend:shift]; return;
+    case NSPageUpFunctionKey: [self moveVertical:-page extend:shift]; return;
+    case NSPageDownFunctionKey: [self moveVertical:page extend:shift]; return;
+    case NSDeleteCharacter: [self deleteBackward:nil]; return;
+    case NSDeleteFunctionKey: [self deleteForward:nil]; return;
+    case '\r': case '\n': [self insertText:@"\n" replacementRange:NSMakeRange(NSNotFound, 0)]; return;
+    case '\t': [self insertText:@"\t" replacementRange:NSMakeRange(NSNotFound, 0)]; return;
+    }
+    // Escape and unhandled function keys are commands, never literal text.
+    if (key == 0x1B || (key >= NSUpArrowFunctionKey && key <= NSModeSwitchFunctionKey)) return;
+    if (!command && !(flags & NSEventModifierFlagControl) && event.characters.length)
+        [self insertText:event.characters replacementRange:NSMakeRange(NSNotFound, 0)];
+    else [super keyDown:event];
 }
 
-- (void)insertText:(id)string replacementRange:(NSRange)range { (void)range; std::wstring error; [self replaceSelectionWithWideText:NormalizeInserted([string description]) error:error]; }
-- (void)deleteBackward:(id)sender { (void)sender; if(_selectionStart==_selectionEnd&&_caret){_selectionStart=_caret-1;} std::wstring e;[self replaceSelectionWithWideText:L"" error:e]; }
-- (void)deleteForward:(id)sender { (void)sender; if(_selectionStart==_selectionEnd&&_caret<[self characterCount])_selectionEnd=_caret+1;std::wstring e;[self replaceSelectionWithWideText:L"" error:e]; }
-- (void)selectAll:(id)sender { (void)sender;BOOL selected=NO;{std::lock_guard<std::mutex>lock(_mutex);if(_document){_selectionStart=_selectionAnchor=0;_selectionEnd=_caret=_document->CharacterCount();selected=YES;}}if(selected)[self changed]; }
-- (void)copy:(id)sender { (void)sender;std::wstring error,text=[self selectedWideText:error];if(error.empty()){NSPasteboard* p=[NSPasteboard generalPasteboard];[p clearContents];[p setString:StringFromUtf16Units(text) forType:NSPasteboardTypeString];}else{NSBeep();} }
-- (void)cut:(id)sender { [self copy:sender]; if(_selectionStart!=_selectionEnd){std::wstring e;[self replaceSelectionWithWideText:L"" error:e];} }
-- (void)paste:(id)sender { (void)sender;NSString* text=[[NSPasteboard generalPasteboard]stringForType:NSPasteboardTypeString];if(text){std::wstring e;[self replaceSelectionWithWideText:NormalizeInserted(text) error:e];} }
-- (void)undo:(id)sender { (void)sender;BOOL undone=NO;{std::lock_guard<std::mutex>lock(_mutex);if(!_document)return;std::wstring e;std::uint64_t s=_selectionStart,n=_selectionEnd;if(_document->Undo(s,n,e)){_selectionStart=_selectionAnchor=s;_selectionEnd=_caret=n;_lineCount.store(_document->LineCount());_characterCount.store(_document->CharacterCount());undone=YES;}}if(undone){[self scrollCaretVisible];[self changed];} }
+- (BOOL)replaceFrom:(Offset)start to:(Offset)end units:(const std::wstring&)units error:(std::wstring&)error
+{
+    if (units.empty() && start == end) return YES;
+    if (!ValidEditorText(units)) {
+        error = L"The text contains an invalid Unicode character or an embedded NUL.";
+        return NO;
+    }
+    Offset afterStart, afterEnd;
+    if (!_file.document->Replace(start, end, units, _anchor, _caret, afterStart, afterEnd, error)) return NO;
+    _anchor = _caret = afterEnd;
+    _continuations.clear();
+    [self revealCaret];
+    [self changed];
+    return YES;
+}
+
+- (BOOL)replaceSelectionWithWideText:(const std::wstring&)text error:(std::wstring&)error
+{
+    auto units = EditorUnits(text);
+    NormalizeLineEndingsForEditorInPlace(units);
+    return [self replaceFrom:[self selectionStart] to:[self selectionEnd] units:units error:error];
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)range
+{
+    NSString* text = [string isKindOfClass:[NSAttributedString class]] ? [string string] : string;
+    if (!text.length) return;
+    std::wstring error;
+    if (![self replaceSelectionWithWideText:EditorUnits(text) error:error]) ReportError(error, self.window);
+}
+
+- (void)deleteBackward:(id)sender { [self deleteAdjacent:YES]; }
+- (void)deleteForward:(id)sender { [self deleteAdjacent:NO]; }
+- (void)delete:(id)sender { [self deleteAdjacent:NO]; }
+
+- (void)deleteAdjacent:(BOOL)backward
+{
+    TextUnitRange range{[self selectionStart], [self selectionEnd]};
+    if (range.start == range.end) range = [self adjacentRange:backward];
+    std::wstring error;
+    if (![self replaceFrom:range.start to:range.end units:L"" error:error]) ReportError(error, self.window);
+}
+
+- (void)selectAll:(id)sender
+{
+    _anchor = 0;
+    _caret = [self characterCount];
+    [self changed];
+}
+
+- (BOOL)copySelection
+{
+    if (_anchor == _caret) return NO;
+    std::wstring error;
+    const auto units = [self selectedWideText:error];
+    if (!error.empty()) { ReportError(error, self.window); return NO; }
+    NSPasteboard* board = [NSPasteboard generalPasteboard];
+    [board clearContents];
+    if (![board setString:StringFromUnits(units) forType:NSPasteboardTypeString]) {
+        ReportError(L"The selected text could not be copied.", self.window);
+        return NO;
+    }
+    return YES;
+}
+
+- (void)copy:(id)sender { [self copySelection]; }
+- (void)cut:(id)sender { if ([self copySelection]) [self deleteForward:sender]; }
+
+- (void)paste:(id)sender
+{
+    NSString* text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    if (text.length > kMappedClipboardLimit) {
+        ReportError(L"Paste is limited to 16 Mi UTF-16 units in large-file mode.", self.window);
+        return;
+    }
+    [self insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+
+- (void)undo:(id)sender
+{
+    std::wstring error;
+    if (!_file.document->Undo(_anchor, _caret, error)) return;
+    _continuations.clear();
+    [self revealCaret];
+    [self changed];
+}
 
 - (NSMenu*)menuForEvent:(NSEvent*)event
 {
-    std::uint64_t position=0;
-    if (![self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position]) return nil;
-    if (position < std::min(_selectionStart,_selectionEnd) || position > std::max(_selectionStart,_selectionEnd)) {
-        _selectionStart=_selectionEnd=_selectionAnchor=_caret=position;
-    }
-    _contextWordStart=position; _contextWordEnd=position;
-    std::wstring word,error;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        if (_document) {
-            wchar_t character=0;
-            while(_contextWordStart>0 && position-_contextWordStart<256U &&
-                  _document->CharacterAt(_contextWordStart-1U,character,error) && IsWordUnit(character))--_contextWordStart;
-            while(_contextWordEnd<_document->CharacterCount() && _contextWordEnd-position<256U &&
-                  _document->CharacterAt(_contextWordEnd,character,error) && IsWordUnit(character))++_contextWordEnd;
-            if(_contextWordEnd>_contextWordStart)_document->ReadRange(_contextWordStart,_contextWordEnd-_contextWordStart,word,error);
+    const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    Offset position;
+    if (![self hitPoint:point position:position]) return nil;
+    if (position < [self selectionStart] || position > [self selectionEnd]) [self moveTo:position extend:NO];
+    NSMenu* menu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+    Row row;
+    if (self.spellingEnabled && [self readRow:RowAtY(point.y, _lineHeight) into:row]) {
+        auto window = [self spellingWindowForRow:row];
+        if (ResolveSpellingContextTarget({window}, window.revision, position, true, _context)) {
+            NSString* word = StringFromUnits(_context.text);
+            NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
+            NSRange misspelled = [checker checkSpellingOfString:word startingAt:0 language:checker.language
+                wrap:NO inSpellDocumentWithTag:0 wordCount:nil];
+            if (NSEqualRanges(misspelled, NSMakeRange(0, word.length))) {
+                NSArray* guesses = [checker guessesForWordRange:misspelled inString:word
+                    language:checker.language inSpellDocumentWithTag:0];
+                for (NSString* guess in guesses) {
+                    NSMenuItem* item = [menu addItemWithTitle:guess action:@selector(replaceContextSpelling:) keyEquivalent:@""];
+                    item.target = self;
+                    item.representedObject = guess;
+                    if (menu.numberOfItems >= 5) break;
+                }
+                if (menu.numberOfItems) [menu addItem:[NSMenuItem separatorItem]];
+            }
         }
     }
-    NSMenu* menu=[[NSMenu alloc] initWithTitle:@""];
-    if(!word.empty()) {
-        NSString* spelling=StringFromUtf16Units(word);
-        NSArray<NSString*>* guesses=[[NSSpellChecker sharedSpellChecker]
-            guessesForWordRange:NSMakeRange(0,spelling.length) inString:spelling
-            language:[[NSSpellChecker sharedSpellChecker] language] inSpellDocumentWithTag:0];
-        NSUInteger count=0;
-        for(NSString* guess in guesses) {
-            if(count++>=5U)break;
-            NSMenuItem* item=[menu addItemWithTitle:guess action:@selector(replaceContextSpelling:) keyEquivalent:@""];
-            [item setTarget:self]; [item setRepresentedObject:guess];
-        }
-        if(count)[menu addItem:[NSMenuItem separatorItem]];
-    }
-    NSMenuItem* undo=[menu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@""];[undo setTarget:self];
+    [menu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@""].target = self;
     [menu addItem:[NSMenuItem separatorItem]];
-    for(NSArray* specification in @[@[@"Cut",NSStringFromSelector(@selector(cut:))],@[@"Copy",NSStringFromSelector(@selector(copy:))],@[@"Paste",NSStringFromSelector(@selector(paste:))],@[@"Delete",NSStringFromSelector(@selector(deleteForward:))],@[@"Select All",NSStringFromSelector(@selector(selectAll:))]]) {
-        NSMenuItem* item=[menu addItemWithTitle:specification[0] action:NSSelectorFromString(specification[1]) keyEquivalent:@""];
-        [item setTarget:self];
+    for (NSArray* spec in @[@[@"Cut", @"cut:"], @[@"Copy", @"copy:"], @[@"Paste", @"paste:"],
+                           @[@"Delete", @"delete:"], @[@"Select All", @"selectAll:"]]) {
+        [menu addItemWithTitle:spec[0] action:NSSelectorFromString(spec[1]) keyEquivalent:@""].target = self;
     }
     return menu;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item
+{
+    if (item.action == @selector(undo:)) return [self canUndo];
+    if (item.action == @selector(copy:) || item.action == @selector(cut:)) return _anchor != _caret;
+    return YES;
 }
 
 - (void)replaceContextSpelling:(NSMenuItem*)sender
 {
     std::wstring error;
-    if([self setSelectionStart:_contextWordStart end:_contextWordEnd error:error])
-        [self replaceSelectionWithWideText:Utf16UnitsFromString([sender representedObject]) error:error];
+    if (!SpellingRevisionMatches(_context.revision, {1, _file.document->Generation(), _layoutVersion}) ||
+        !_file.document->MatchesAt(_context.start, _context.text, true, false, error)) return;
+    if (![self replaceFrom:_context.start to:_context.start + _context.length
+        units:EditorUnits((NSString*)sender.representedObject) error:error]) ReportError(error, self.window);
 }
 
-- (void)scrollCaretVisible
+- (BOOL)setSelectionStart:(Offset)start end:(Offset)end error:(std::wstring&)error
 {
-    std::lock_guard<std::mutex> lock(_mutex);if(!_document)return;std::wstring error;classic_notepad::LargeDocumentLineColumn c;if(!_document->PositionToLineColumn(_caret,c,error))return;_preferredColumn=c.column;
-    [self scrollRectToVisible:NSMakeRect(6+c.column*_characterWidth,4+c.line*_lineHeight,2,_lineHeight)];
-    [self setNeedsDisplayInRect:self.visibleRect];
+    if (!_file.document->IsCharacterBoundary(start, error) ||
+        !_file.document->IsCharacterBoundary(end, error)) return NO;
+    _anchor = start;
+    _caret = end;
+    [self revealCaret];
+    [self changed];
+    return YES;
 }
-- (void)changed { [self refreshFrame];[self setNeedsDisplay:YES];[self.changeDelegate largeFileViewDidChange:self]; }
 
-- (BOOL)replaceSelectionWithWideText:(const std::wstring&)text error:(std::wstring&)error
+- (BOOL)goToLine:(Offset)line error:(std::wstring&)error
 {
-    const auto start=std::min(_selectionStart,_selectionEnd),end=std::max(_selectionStart,_selectionEnd);std::uint64_t as=0,ae=0;
-    {std::lock_guard<std::mutex>lock(_mutex);if(!_document||!_document->Replace(start,end,text,_selectionStart,_selectionEnd,as,ae,error))return NO;_lineCount.store(_document->LineCount());_characterCount.store(_document->CharacterCount());}
-    _selectionStart=_selectionEnd=_selectionAnchor=_caret=ae;[self scrollCaretVisible];[self changed];return YES;
+    Offset position;
+    if (!line || !_file.document->LineStart(line - 1, position, error)) return NO;
+    return [self setSelectionStart:position end:position error:error];
 }
-- (BOOL)setSelectionStart:(std::uint64_t)start end:(std::uint64_t)end error:(std::wstring&)error {{std::lock_guard<std::mutex>lock(_mutex);if(!_document||start>_document->CharacterCount()||end>_document->CharacterCount()){error=L"Selection is outside the indexed document.";return NO;}_selectionStart=_selectionAnchor=start;_selectionEnd=_caret=end;}[self scrollCaretVisible];[self changed];return YES;}
-- (BOOL)goToLine:(std::uint64_t)line error:(std::wstring&)error {if(!line){error=L"Line numbers start at 1.";return NO;}std::uint64_t p=0;{std::lock_guard<std::mutex>lock(_mutex);if(!_document||!_document->LineStart(line-1,p,error))return NO;}return[self setSelectionStart:p end:p error:error];}
-- (BOOL)findText:(const std::wstring&)text matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord forward:(BOOL)forward error:(std::wstring&)error {classic_notepad::LargeDocumentMatch m;{std::lock_guard<std::mutex>lock(_mutex);if(!_document||!_document->Find(text,forward?_selectionEnd:_selectionStart,matchCase,wholeWord,forward,m,error))return NO;}return[self setSelectionStart:m.start end:m.start+m.length error:error];}
-- (std::uint64_t)replaceAllText:(const std::wstring&)text replacement:(const std::wstring&)replacement matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord error:(std::wstring&)error {bool cancelled=false;std::uint64_t count=0;{std::lock_guard<std::mutex>lock(_mutex);if(_document)count=_document->ReplaceAll(text,replacement,matchCase,wholeWord,cancelled,[]{return false;},error);if(_document){_lineCount.store(_document->LineCount());_characterCount.store(_document->CharacterCount());}}if(count)[self changed];return count;}
-- (std::wstring)selectedWideText:(std::wstring&)error {const auto s=std::min(_selectionStart,_selectionEnd),e=std::max(_selectionStart,_selectionEnd);if(e-s>kClipboardLimit){error=L"Copy is limited to 16 Mi UTF-16 units in large-file mode.";return{};}return[self boundedTextFrom:s length:e-s error:error];}
-- (std::wstring)boundedTextFrom:(std::uint64_t)start length:(std::uint64_t)length error:(std::wstring&)error {std::wstring text;std::lock_guard<std::mutex>lock(_mutex);if(!_document||!_document->ReadRange(start,length,text,error))return{};return text;}
+
+- (BOOL)selectionMatches:(const std::wstring&)needle matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord
+{
+    std::wstring error;
+    const auto units = EditorUnits(needle);
+    return [self selectionEnd] - [self selectionStart] == units.size() &&
+        _file.document->MatchesAt([self selectionStart], units, matchCase, wholeWord, error);
+}
+
+- (BOOL)findText:(const std::wstring&)text matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord
+    forward:(BOOL)forward error:(std::wstring&)error
+{
+    const auto needle = EditorUnits(text);
+    const auto start = forward ? [self selectionEnd] : [self selectionStart];
+    const auto anchor = _anchor, caret = _caret;
+    auto snapshot = _file.document->Clone();
+    LargeDocumentMatch match;
+    if (!RunOperation(@"Finding text…", [&](const auto& shouldCancel) {
+        return snapshot->Find(needle, start, matchCase, wholeWord, forward, match, error, shouldCancel);
+    }, error)) return NO;
+    if (_anchor != anchor || _caret != caret || snapshot->Generation() != _file.document->Generation()) return NO;
+    return [self setSelectionStart:match.start end:match.start + match.length error:error];
+}
+
+- (Offset)replaceAllText:(const std::wstring&)text replacement:(const std::wstring&)replacement
+    matchCase:(BOOL)matchCase wholeWord:(BOOL)wholeWord error:(std::wstring&)error
+{
+    const auto needle = EditorUnits(text);
+    auto units = EditorUnits(replacement);
+    if (needle.empty() || !ValidEditorText(units)) return 0;
+    NormalizeLineEndingsForEditorInPlace(units);
+    auto candidate = _file.document->Clone();
+    const auto generation = candidate->Generation();
+    Offset count = 0;
+    if (!RunOperation(@"Replacing text…", [&](const auto& shouldCancel) {
+        bool cancelled = false;
+        count = candidate->ReplaceAll(needle, units, matchCase, wholeWord, cancelled, shouldCancel, error);
+        return !cancelled && count != 0;
+    }, error)) return 0;
+    if (generation != _file.document->Generation()) {
+        error = L"The document changed before the replacements could be applied.";
+        return 0;
+    }
+    _file.document = std::move(candidate);
+    _anchor = _caret = 0;
+    _continuations.clear();
+    [self revealCaret];
+    [self changed];
+    return count;
+}
+
+- (std::wstring)selectedWideText:(std::wstring&)error
+{
+    const Offset length = [self selectionEnd] - [self selectionStart];
+    if (length > kMappedClipboardLimit) {
+        error = L"Copy is limited to 16 Mi UTF-16 units in large-file mode.";
+        return {};
+    }
+    return [self boundedTextFrom:[self selectionStart] length:length error:error];
+}
+
+- (std::wstring)boundedTextFrom:(Offset)start length:(Offset)length error:(std::wstring&)error
+{
+    std::wstring result;
+    if (!_file.document->ReadRange(start, length, result, error)) return {};
+    return result;
+}
 
 - (BOOL)saveToPath:(const std::wstring&)path error:(std::wstring&)error
 {
-    [SavingCursor() push];
-    [SavingCursor() set];
-    [[self window] displayIfNeeded];
-    if(!_indexingComplete.load()&&_indexThread.joinable())_indexThread.join();
-    if(!_encodingValid.load()||!_indexingComplete.load()){[NSCursor pop];error=L"Large-file indexing did not complete.";return NO;}
-    std::unique_ptr<classic_notepad::LargeDocument> snapshot;std::uint64_t generation=0;{std::lock_guard<std::mutex>lock(_mutex);snapshot=_document->Clone();generation=_document->Generation();}
-    const std::string destination=Utf8Path(path);std::string pattern=destination+".classic-notepad-save-XXXXXX";std::vector<char> name(pattern.begin(),pattern.end());name.push_back(0);int output=mkstemp(name.data());if(output<0){[NSCursor pop];error=L"A sibling temporary save file could not be created.";return NO;}
-    auto writeAll=[&](const std::uint8_t*data,std::size_t size){while(size){ssize_t n=write(output,data,size);if(n<=0)return false;data+=n;size-=static_cast<std::size_t>(n);}return true;};bool okay=true;
-    if(_encoding==classic_notepad::LargeFileEncoding::Utf16Le){const std::uint8_t bom[]={0xff,0xfe};okay=writeAll(bom,2);}else if(_dataOffset==3){const std::uint8_t bom[]={0xef,0xbb,0xbf};okay=writeAll(bom,3);}
-    const auto target=_encoding==classic_notepad::LargeFileEncoding::Utf16Le?classic_notepad::TextEncoding::Utf16LeBom:classic_notepad::TextEncoding::Utf8NoBom;
-    if(okay)okay=snapshot->StreamText([&](const std::wstring&units){std::vector<std::uint8_t>encoded;std::wstring e;return classic_notepad::EncodeTextChunk(PlatformWideFromUtf16(units),target,false,encoded,e)&&writeAll(encoded.data(),encoded.size());},[]{return false;},error);
-    if(okay&&fsync(output)!=0)okay=false;if(close(output)!=0)okay=false;if(okay&&rename(name.data(),destination.c_str())!=0)okay=false;if(!okay){unlink(name.data());if(error.empty())error=L"The complete temporary save could not replace the destination.";[NSCursor pop];return NO;}
-    {std::lock_guard<std::mutex>lock(_mutex);if(_document&&_document->Generation()==generation)_document->MarkSaved();}_path=path;[self changed];[NSCursor pop];return YES;
+    auto snapshot = _file.document->Clone();
+    const auto encoding = _file.metadata.encoding;
+    const auto ending = _file.metadata.saveLineEnding;
+    auto destination = path;
+    Offset size = 0;
+    const bool saved = RunOperation(@"Saving document…", [&](const auto& shouldCancel) {
+        return SaveMappedFile(destination, *snapshot, encoding, ending, size, error, shouldCancel);
+    }, error);
+    if (!saved) return NO;
+    if (snapshot->Generation() != _file.document->Generation()) {
+        error = L"The earlier copy was saved. The current document still has unsaved changes.";
+        return NO;
+    }
+    _file.document->MarkSaved();
+    _file.metadata.path = std::move(destination);
+    _file.size = size;
+    [self changed];
+    return YES;
 }
 
-- (const std::wstring&)documentPath{return _path;}
-- (classic_notepad::LargeFileEncoding)largeEncoding{return _encoding;}
-- (BOOL)isModified{std::lock_guard<std::mutex>lock(_mutex);return _document&&_document->IsModified();}
-- (BOOL)isIndexingComplete{return _indexingComplete.load();}
-- (BOOL)isEncodingValid{return _encodingValid.load();}
-- (std::uint64_t)fileSize{return _fileSize;}
-- (std::uint64_t)indexedBytes{return _indexedBytes.load();}
-- (std::uint64_t)characterCount{std::lock_guard<std::mutex>lock(_mutex);return _document?_document->CharacterCount():0;}
-- (std::uint64_t)lineCount{std::lock_guard<std::mutex>lock(_mutex);return _document?_document->LineCount():1;}
-- (std::uint64_t)maximumLineColumns{return _maximumLineColumns.load();}
-- (std::uint64_t)topVisibleLine{return static_cast<std::uint64_t>(std::max<CGFloat>(0.0,floor(self.visibleRect.origin.y/_lineHeight)));}
-- (std::uint64_t)pieceCount{std::lock_guard<std::mutex>lock(_mutex);return _document?_document->PieceCount():0;}
-- (std::uint64_t)insertedBufferBytes{std::lock_guard<std::mutex>lock(_mutex);return _document?_document->InsertedBufferBytes():0;}
-- (std::uint64_t)firstUsableMilliseconds{return _firstUsableMs.load();}
-- (std::uint64_t)firstViewportPaintMilliseconds{return _firstPaintMs.load();}
-- (void)markFirstViewportPresented
+- (const std::wstring&)documentPath { return _file.metadata.path; }
+- (const Document::StagedLargeLoad&)metadata { return _file.metadata; }
+- (BOOL)isModified { return _file.document && _file.document->IsModified(); }
+- (BOOL)canUndo { return _file.document && _file.document->CanUndo(); }
+- (BOOL)isIndexingComplete { return _file.document != nullptr; }
+- (BOOL)isEncodingValid { return _file.document != nullptr; }
+- (Offset)fileSize { return _file.size; }
+- (Offset)indexedBytes { return _file.size; }
+- (Offset)characterCount { return _file.document ? _file.document->CharacterCount() : 0; }
+- (Offset)displayedCharacterCount { return _file.document ? _file.document->DisplayedCharacterCount() : 0; }
+- (Offset)lineCount { return _file.document ? _file.document->LineCount() : 1; }
+- (Offset)maximumLineColumns { return _file.document ? _file.document->MaximumLineColumns() : 0; }
+- (Offset)topVisibleLine { return [self lineForRow:RowAtY(self.visibleRect.origin.y, _lineHeight)]; }
+- (Offset)pieceCount { return _file.document ? _file.document->PieceCount() : 0; }
+- (Offset)insertedBufferBytes { return _file.document ? _file.document->InsertedBufferBytes() : 0; }
+- (Offset)firstUsableMilliseconds { return _firstUsableMs; }
+- (Offset)firstViewportPaintMilliseconds { return _firstPaintMs; }
+- (void)markFirstUsable { _firstUsableMs = NowMilliseconds() - _startedMs; }
+- (Offset)fullIndexMilliseconds { return _fullIndexMs; }
+- (Offset)caretPosition { return _caret; }
+- (Offset)selectionStart { return std::min(_anchor, _caret); }
+- (Offset)selectionEnd { return std::max(_anchor, _caret); }
+
+- (LargeDocumentLineColumn)caretCoordinate
 {
-    std::uint64_t expected = 0;
-    _firstPaintMs.compare_exchange_strong(expected,
-        std::max<std::uint64_t>(1, NowMilliseconds() - _startedMs));
+    LargeDocumentLineColumn c;
+    std::wstring error;
+    if (_file.document) _file.document->PositionToLineColumn(_caret, c, error);
+    return c;
 }
-- (std::uint64_t)fullIndexMilliseconds{return _fullIndexMs.load();}
-- (std::uint64_t)caretPosition{return _caret;}
-- (std::uint64_t)selectionStart{return _selectionStart;}
-- (std::uint64_t)selectionEnd{return _selectionEnd;}
-- (std::uint64_t)caretLine{std::lock_guard<std::mutex>lock(_mutex);classic_notepad::LargeDocumentLineColumn c;std::wstring e;return _document&&_document->PositionToLineColumn(_caret,c,e)?c.line:0;}
-- (std::uint64_t)caretColumn{std::lock_guard<std::mutex>lock(_mutex);classic_notepad::LargeDocumentLineColumn c;std::wstring e;return _document&&_document->PositionToLineColumn(_caret,c,e)?c.column:0;}
-- (void)setEditorFont:(NSFont*)font{if(font&&font!=_font){[font retain];[_font release];_font=font;}_lineHeight=ceil([_font ascender]-[_font descender]+[_font leading])+2;_characterWidth=ceil([@"M" sizeWithAttributes:@{NSFontAttributeName:_font}].width);[self changed];}
-- (void)changeFont:(id)sender{NSFont* converted=[sender convertFont:_font];if(converted)[self setEditorFont:converted];}
-- (void)setWordWrapEnabled:(BOOL)enabled{_wordWrap=enabled;[self changed];}
-- (BOOL)wordWrapEnabled{return _wordWrap;}
-- (id)accessibilityValue { std::wstring e; const auto line=[self caretLine]; std::uint64_t start=0,end=0,next=0; {std::lock_guard<std::mutex>lock(_mutex);if(!_document||!_document->LineRange(line,start,end,next,e))return @"";} return StringFromUtf16Units([self boundedTextFrom:start length:std::min<std::uint64_t>(end-start,4096) error:e]); }
+
+- (Offset)caretLine { return [self caretCoordinate].line; }
+- (Offset)caretColumn { return [self caretCoordinate].column; }
+
+- (void)setEditorFont:(NSFont*)font
+{
+    if (!font || font == _font) return;
+    [_font release];
+    _font = [font retain];
+    _lineHeight = ceil(font.ascender - font.descender + font.leading) + 2;
+    _characterWidth = std::max<CGFloat>(1, [@"M" sizeWithAttributes:@{NSFontAttributeName:font}].width);
+    ++_layoutVersion;
+    [self revealCaret];
+    [self changed];
+}
+
+- (void)changeFont:(id)sender { [self setEditorFont:[sender convertFont:_font]]; }
+- (BOOL)wordWrapEnabled { return _wordWrap; }
+
+- (void)setWordWrapEnabled:(BOOL)enabled
+{
+    if (_wordWrap == enabled) return;
+    _wordWrap = enabled;
+    ++_layoutVersion;
+    _continuations.clear();
+    [self revealCaret];
+    [self changed];
+}
+
+- (id)accessibilityValue
+{
+    std::wstring error;
+    Offset start, end, next;
+    if (!_file.document || !_file.document->LineRange([self caretLine], start, end, next, error)) return @"";
+    auto units = [self boundedTextFrom:start length:std::min<Offset>(end - start, 4096) error:error];
+    if (!units.empty() && IsHighSurrogateUnit(units.back())) units.pop_back();
+    return StringFromUnits(units);
+}
 
 @end

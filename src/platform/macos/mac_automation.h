@@ -77,18 +77,19 @@ public:
     virtual bool Save(std::wstring& errorMessage) = 0;
     virtual bool SaveAs(const std::wstring& path, std::wstring& errorMessage) = 0;
     virtual void SetText(const std::wstring& text) = 0;
-    virtual void InsertText(const std::wstring& text) = 0;
+    virtual bool InsertText(const std::wstring& text) = 0;
     virtual std::wstring GetText() const = 0;
     virtual std::wstring GetTitle() const = 0;
     virtual bool IsModified() const = 0;
     virtual MacAutomationDocumentMetadata GetDocumentMetadata() const = 0;
     virtual std::wstring GetStatusText() const = 0;
     virtual MacAutomationSelection GetSelection() const = 0;
-    virtual void SetSelection(std::size_t start, std::size_t end) = 0;
+    virtual bool SetSelection(std::size_t start, std::size_t end) = 0;
     virtual void SelectAll() = 0;
     virtual void Undo() = 0;
     virtual void DeleteSelection() = 0;
-    virtual void DeleteForward() = 0;
+    virtual void Delete(bool backward) = 0;
+    virtual bool SelectedText(std::wstring& result, std::wstring& error) const = 0;
     virtual bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool searchDown) = 0;
     virtual bool FindNext(bool matchCase, bool wholeWord, bool searchDown) = 0;
     virtual bool Replace(
@@ -117,12 +118,9 @@ public:
     virtual std::vector<std::wstring> SuggestSpelling(const std::wstring& word, std::size_t limit) const = 0;
     virtual bool IgnoreSpelling(const std::wstring& word, std::wstring& errorMessage) = 0;
     virtual bool AddSpelling(const std::wstring& word, bool dryRun, std::wstring& errorMessage) = 0;
-    virtual MacAutomationLargeFileState GetLargeFileState() const { return {}; }
+    virtual MacAutomationLargeFileState GetLargeFileState() const = 0;
     virtual bool GetLargeFileRange(std::uint64_t start, std::uint64_t length,
-        std::wstring& text, std::wstring& errorMessage) const
-    {
-        (void)start; (void)length; text.clear(); errorMessage = L"Large-file mode is not active."; return false;
-    }
+        std::wstring& text, std::wstring& errorMessage) const = 0;
 };
 
 class MacAutomationController {

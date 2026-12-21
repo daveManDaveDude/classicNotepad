@@ -1,5 +1,7 @@
 # macOS Large-Document Testing And Parity Handoff
 
+> This handoff describes the original starting point for the Mac port. The AppKit editor now supports mapped documents. See the [current macOS behavior and test commands](../README.md#macos-appkit-target) before using the scenarios below.
+
 Copy this document into a Codex session running on the target Mac, or tell Codex to read this file and carry out the task autonomously.
 
 ## Objective
