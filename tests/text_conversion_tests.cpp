@@ -9,6 +9,7 @@
 #include "spelling.h"
 #include "spell_text_utils.h"
 #include "text_metadata.h"
+#include "text_search_semantics.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1307,6 +1308,21 @@ void TestLargeFileScrollMapping()
             mapping.TopToPosition(mapping.MaximumTop()) ==
                 static_cast<int>(mapping.MaximumPosition()),
             "Large-count thumb conversion preserves first and last-page endpoints without overflow");
+    }
+}
+
+void TestAsciiSearch()
+{
+    using namespace classic_notepad;
+    for (wchar_t left = 0; left < 128; ++left) {
+        Expect(IsSearchWordUnit(left) == (left == L'_' || std::iswalnum(left) != 0),
+            "ASCII words include digits and underscores but exclude punctuation");
+        for (wchar_t right = 0; right < 128; ++right) {
+            Expect(SearchCodeUnitsEqual(left, right, true) == (left == right),
+                "Case-sensitive ASCII comparison is exact");
+            Expect(SearchCodeUnitsEqual(left, right, false) == (std::towlower(left) == std::towlower(right)),
+                "Case-insensitive ASCII comparison folds only letters");
+        }
     }
 }
 
@@ -3193,6 +3209,7 @@ int main()
     TestLargeFileBoundedPieceBuilder();
     TestLargeFileEditedWidthSummaries();
     TestLargeFileScrollMapping();
+    TestAsciiSearch();
     TestLargeDocumentPieceTable();
     TestLargeDocumentUnicodeBoundaries();
     TestLargeDocumentBoundedStreamingAndCancellation();

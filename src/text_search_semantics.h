@@ -21,6 +21,7 @@ inline bool IsSearchWordUnit(wchar_t character)
     if (character >= L'0' && character <= L'9') return true;
     if (character >= L'A' && character <= L'Z') return true;
     if (character >= L'a' && character <= L'z') return true;
+    if (static_cast<unsigned>(character) < 128U) return false;
 #if defined(_WIN32)
     WORD characterType = 0;
     const wchar_t value = character;
@@ -37,6 +38,9 @@ inline bool SearchCodeUnitsEqual(wchar_t left, wchar_t right, bool matchCase)
     if (left >= L'A' && left <= L'Z') left = static_cast<wchar_t>(left + (L'a' - L'A'));
     if (right >= L'A' && right <= L'Z') right = static_cast<wchar_t>(right + (L'a' - L'A'));
     if (left == right) return true;
+    // Both ASCII letters have already been folded. Avoid a platform call
+    // for each unmatched character in a long line of plain text.
+    if (static_cast<unsigned>(left) < 128U && static_cast<unsigned>(right) < 128U) return false;
 #if defined(_WIN32)
     return CompareStringOrdinal(&left, 1, &right, 1, TRUE) == CSTR_EQUAL;
 #else
