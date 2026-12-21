@@ -17,7 +17,7 @@ Current version [`1.3.1`](VERSION). The project uses C++17, CMake and native des
 
 ## Everyday editing on Windows and Linux
 
-- Open a file from the command line or use the File menu. A leading `*` marks unsaved changes. New, Open and Exit prompt before discarding edits.
+- Each launch opens its own window. Use `File > Open` to change documents in the current window. A leading `*` marks unsaved changes. New, Open and Exit prompt before discarding edits.
 - Use `Ctrl+F` to find text, `F3` for the next match, `Ctrl+H` to replace and `Ctrl+G` to jump to a line. The status bar shows the logical line and column, character count, line endings and encoding.
 - The Format menu changes the font and wrapping. The View menu toggles the status bar. Right-click for editing commands and spelling suggestions when available.
 - Windows uses the standard Find and Replace dialogs and the system font picker. `F5` inserts the time and date. Page Setup and Print are available for ordinary documents.
@@ -37,7 +37,7 @@ The regression suite creates a 150 MiB, four-line coordinate file and checks scr
 
 ## Linux GTK Target
 
-See [Linux build and test instructions](docs/LINUX_BUILD_ENVIRONMENT.md) for Ubuntu and WSL. The GTK app uses `GtkTextBuffer` for ordinary notes and a drawing area for the shared large-file editor. Install `libspelling-1-dev` and `hunspell-en-gb` for British English spelling. Appearance follows the desktop or the `CLASSIC_NOTEPAD_THEME` override (`system`, `light` or `dark`).
+See [Linux build and test instructions](docs/LINUX_BUILD_ENVIRONMENT.md) for Ubuntu and WSL. The GTK app uses `GtkTextBuffer` for ordinary notes and a drawing area for the shared large-file editor. The application icon is embedded in the executable. Install `libspelling-1-dev` and `hunspell-en-gb` for British English spelling. Appearance follows the desktop or the `CLASSIC_NOTEPAD_THEME` override (`system`, `light` or `dark`).
 
 ## macOS AppKit Target
 
@@ -135,7 +135,9 @@ To install the language support on Windows 10 or Windows 11:
 
 Install [Visual Studio Build Tools or Community](https://visualstudio.microsoft.com/downloads/) with **Desktop development with C++**, the MSVC x64/x86 tools, a Windows SDK and **C++ CMake tools for Windows**. The scripts support Visual Studio 2026, 2022 and 2019. They check for CMake on `PATH` and in the Visual Studio and standalone installation folders. Python 3 runs the automation tests.
 
-A local Release build and test run can use its own folder without incrementing `VERSION`.
+The default Visual Studio Release build links the C++ runtime into `ClassicNotepad.exe`. You can copy the executable on its own. The editor, menus and scrollbars scale with the Windows system DPI.
+
+To build and test in a separate folder without incrementing `VERSION`, run the following commands.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Configuration Release -SkipVersionIncrement -BuildDirectory out\win

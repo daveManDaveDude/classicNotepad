@@ -1984,6 +1984,8 @@ class LargeFileModeTests(unittest.TestCase):
                     output.write(block)
 
             with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=10.0) as app:
+                scale = app.command("getEditorWidthState")["editorWidth"]["windowDpi"] / 96
+                width, height = round(400 * scale), round(120 * scale)
                 app.command("openFile", path=str(path))
                 state = app.command("getLargeFileState")["largeFile"]
                 deadline = time.monotonic() + 45.0
@@ -1999,10 +2001,10 @@ class LargeFileModeTests(unittest.TestCase):
                 app.command("setSelection", start=0, end=0)
                 self.assertTrue(app.command("getLargeFileState")["largeFile"]["wordWrap"])
                 # First fit both lines, then make scrollbars necessary again.
-                app.command("resizeLargeFileViewport", width=2000, height=700)
-                small_view = app.command("resizeLargeFileViewport", width=400, height=120)["largeFile"]
-                self.assertEqual(small_view["viewportWidth"], 400, small_view)
-                self.assertEqual(small_view["viewportHeight"], 120, small_view)
+                app.command("resizeLargeFileViewport", width=round(1500 * scale), height=round(600 * scale))
+                small_view = app.command("resizeLargeFileViewport", width=width, height=height)["largeFile"]
+                self.assertEqual(small_view["viewportWidth"], width, small_view)
+                self.assertEqual(small_view["viewportHeight"], height, small_view)
 
                 def current_wrap_anchor():
                     windows = app.command("getLargeFileVisibleWindows")["windows"]
@@ -2019,8 +2021,8 @@ class LargeFileModeTests(unittest.TestCase):
                 for _ in range(8):
                     app.command("sendLargeFileVerticalScroll", scrollCommand=3)  # SB_PAGEDOWN
                     anchors.append(current_wrap_anchor())
-                    self.assertEqual(anchors[-1][2]["viewportWidth"], 400)
-                    self.assertEqual(anchors[-1][2]["viewportHeight"], 120)
+                    self.assertEqual(anchors[-1][2]["viewportWidth"], width)
+                    self.assertEqual(anchors[-1][2]["viewportHeight"], height)
 
                 anchor_starts = [start for _, start, _ in anchors]
                 anchor_lines = [line for line, _, _ in anchors]
@@ -2050,7 +2052,7 @@ class LargeFileModeTests(unittest.TestCase):
                 assert_last_page_filled()
                 app.command("setFont", font="Consolas 16")
                 assert_last_page_filled()
-                app.command("resizeLargeFileViewport", width=360, height=140)
+                app.command("resizeLargeFileViewport", width=round(360 * scale), height=round(140 * scale))
                 assert_last_page_filled()
                 self.assertEqual(app.command("getLargeFileState")["largeFile"]["topLine"], 1)
 
@@ -2676,8 +2678,18 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertLess(tab_right["viewportLastBuildDecodedCharacters"], 8192)
                 self.assertEqual(tab_right["horizontalOffset"], tab_right["horizontalMaximumOffset"])
                 self.assertGreater(tab_right["viewportLastLogicalAnchor"], 65536)
+                # A click within an eight-space tab snaps to its nearer edge,
+                # which can be more than 20 pixels away at high DPI.
                 tab_click = app.command("sendLargeFileClick", x=100, y=8)["largeFile"]
-                self.assertLessEqual(abs(tab_click["caretRectangle"]["left"] - 100), 20)
+                tab_edge = tab_click["caretRectangle"]["left"]
+                self.assertGreaterEqual(tab_edge, 0)
+                self.assertLess(tab_edge, tab_right["viewportWidth"] // 2)
+                repeat = app.command("sendLargeFileClick", x=tab_edge, y=8)["largeFile"]
+                self.assertEqual(repeat["caret"], tab_click["caret"])
+                tail_x = tab_right["viewportWidth"] - 20
+                tail_click = app.command("sendLargeFileClick", x=tail_x, y=8)["largeFile"]
+                self.assertGreaterEqual(tail_click["caret"], tab_right["characterCount"] - len("TAIL-END"))
+                self.assertLessEqual(abs(tail_click["caretRectangle"]["left"] - tail_x), 20)
                 assert_caret_uses_visible_mapping()
                 app.command("sendLargeFileKey", key=0x23)  # End
                 tab_end, tab_end_windows = assert_caret_uses_visible_mapping()

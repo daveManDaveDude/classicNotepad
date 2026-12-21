@@ -79,6 +79,20 @@ class FileWorkflowTests(unittest.TestCase):
                     self.assertEqual(state["saveRecoveryPath"], str(source_path))
                     self.assertFalse(app.command("isModified")["modified"])
                     self.assertEqual(list(Path(temp_root).glob("late-replace-error.txt.classic-notepad-save-*.tmp")), [])
+
+                    # A new name uses a different Windows rename path. The same
+                    # late failure must still be recognised as a completed save.
+                    copy = Path(temp_root) / "late-replace-café.txt"
+                    app.command("insertText", text="Y")
+                    app.command("saveAs", path=str(copy))
+                    state = app.command("getLargeFileState")["largeFile"]
+                    self.assertEqual(copy.read_bytes(), b"XYoriginal text")
+                    self.assertEqual(source_path.read_bytes(), expected)
+                    self.assertTrue(state["saveCommitted"])
+                    self.assertEqual(state["saveFailureStage"], "none")
+                    self.assertEqual(state["saveRecoveryPath"], str(copy))
+                    self.assertFalse(app.command("isModified")["modified"])
+                    self.assertEqual(list(Path(temp_root).glob("*.tmp")), [])
         finally:
             if previous_fault is None:
                 os.environ.pop("CLASSIC_NOTEPAD_TEST_SAVE_FAULT", None)
@@ -210,6 +224,18 @@ class FileWorkflowTests(unittest.TestCase):
                 self.assertEqual(app.command("getText")["text"], "from argument")
                 self.assertEqual(app.command("getTitle")["title"], "argument.txt - Classic Notepad")
                 self.assertFalse(app.command("isModified")["modified"])
+
+                if automation_platform() in ("windows", "linux"):
+                    second = Path(temp_root) / "other.txt"
+                    second.write_bytes(b"another document")
+                    app.command("setText", text="unsaved first note")
+                    with ClassicNotepadDriver(automation_binary(), automation_platform(), str(second)) as other:
+                        self.assertEqual(other.command("getText")["text"], "another document")
+                        self.assertEqual(other.command("getTitle")["title"], "other.txt - Classic Notepad")
+                        self.assertFalse(other.command("isModified")["modified"])
+                        self.assertEqual(app.command("getText")["text"], "unsaved first note")
+                        self.assertTrue(app.command("isModified")["modified"])
+                    self.assertEqual(path.read_bytes(), b"from argument")
 
     def test_command_line_missing_file_creates_document_for_path(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:

@@ -235,7 +235,7 @@ public:
     bool AutomationSendEditorLineScroll(int horizontalUnits, int verticalLines);
     bool AutomationSendEditorKey(UINT virtualKey, bool shift, bool control);
     bool AutomationClickEditorClientPoint(int x, int y);
-    bool AutomationSendEditorDrag(int startX, int startY, int endX, int endY);
+    bool AutomationSendEditorDrag(int startX, int startY, int endX, int endY, bool shift);
     void AutomationPasteTextThroughProductionHandler(const std::wstring& text);
     AutomationPasteTiming AutomationGetLastPasteTiming() const;
     std::wstring AutomationGetLastPasteOutcome() const;
@@ -402,6 +402,7 @@ private:
     bool TrySetEditorText(HWND editor, const std::wstring& text, std::wstring& errorMessage) const;
     HWND CreateStatusBar();
     void ResizeEditor();
+    bool ResizeEditorViewportForTesting(int width, int height);
     void UpdateEditorFrameStyle();
     RECT GetEditorHostRect();
     RECT GetEditorRectForScrollBars(const RECT& hostRect, bool verticalVisible, bool horizontalVisible) const;

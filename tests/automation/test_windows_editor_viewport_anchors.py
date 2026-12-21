@@ -106,7 +106,9 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
                 app.command("sendEditorHorizontalScroll", scrollCommand=1)  # SB_LINERIGHT
                 before = app.command("getEditorWidthState")["editorWidth"]
                 self.assertGreater(before["horizontalOffset"], 0, before)
-                app.command("resizeEditorViewport", width=1500, height=1000)
+                # Fit the measured row, including at larger desktop font scales.
+                fit_width = max(1500, before["documentWidth"] + 80)
+                app.command("resizeEditorViewport", width=fit_width, height=1000)
                 clamped = app.command("getEditorWidthState")["editorWidth"]
                 self.assertFalse(clamped["horizontalScrollBarVisible"], clamped)
                 self.assertEqual(clamped["horizontalMaximumOffset"], 0, clamped)

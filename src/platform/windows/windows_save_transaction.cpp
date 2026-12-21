@@ -6,12 +6,14 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace classic_notepad {
 namespace {
 
 std::atomic<std::uint64_t> gNextSaveFileId{1};
+bool gSaveFaultsEnabled = false;
 std::atomic<bool> gReopenFaultInjected{false};
 std::atomic<bool> gDestructiveReplacementFaultInjected{false};
 constexpr int kFileRenameInfoExClass = 22;
@@ -288,7 +290,6 @@ bool ReplaceWindowsSaveFile(
     DWORD tempIndexLow = 0;
     const bool haveIdentity = GetFileIdentity(temporaryPath, tempVolume, tempIndexHigh, tempIndexLow);
     const DWORD destinationAttributes = GetFileAttributesW(destinationPath.c_str());
-    bool injectLateReplaceError = false;
     if (destinationAttributes != INVALID_FILE_ATTRIBUTES &&
         (destinationAttributes & FILE_ATTRIBUTE_READONLY) != 0U) {
         diagnostics.failureStage = SaveFailureStage::Replace;
@@ -299,105 +300,71 @@ bool ReplaceWindowsSaveFile(
         errorMessage = FormatWindowsSaveError(diagnostics, L"The read-only destination could not be replaced.");
         return false;
     }
+    const auto committed = [&](bool recovered) {
+        diagnostics.failureStage = SaveFailureStage::None;
+        diagnostics.win32Error = ERROR_SUCCESS;
+        diagnostics.outputComplete = true;
+        diagnostics.committed = true;
+        if (recovered) diagnostics.recoveryPath = destinationPath;
+        else diagnostics.recoveryPath.clear();
+        errorMessage.clear();
+        return true;
+    };
+    const auto destinationIsOutput = [&] {
+        return haveIdentity && SameFileIdentity(destinationPath, tempVolume, tempIndexHigh, tempIndexLow);
+    };
+
     const bool injectReplacementFailure = WindowsSaveFaultRequested(L"replace");
-    const bool injectDestinationMovedFailure =
-        WindowsSaveFaultRequested(L"replace-destination-moved");
+    const bool injectDestinationMovedFailure = WindowsSaveFaultRequested(L"replace-destination-moved");
+    const bool injectLateError = WindowsSaveFaultRequested(L"replace-after-commit");
+    bool moved = false;
+    DWORD error = ERROR_FILE_NOT_FOUND;
     if (injectReplacementFailure) {
-        SetLastError(ERROR_ACCESS_DENIED);
+        error = ERROR_ACCESS_DENIED;
     } else if (injectDestinationMovedFailure && destinationAttributes != INVALID_FILE_ATTRIBUTES) {
-        DWORD moveError = ERROR_SUCCESS;
-        if (MoveDestinationAsideForTest(destinationPath, moveError)) {
-            // Materialize the destructive state with real filesystem calls:
-            // the old destination is retained under a test backup name, then
-            // ReplaceFileW is invoked after its destination has vanished.
-            if (ReplaceFileW(destinationPath.c_str(), temporaryPath.c_str(), nullptr, 0, nullptr, nullptr)) {
-                diagnostics.failureStage = SaveFailureStage::None;
-                diagnostics.win32Error = ERROR_SUCCESS;
-                diagnostics.outputComplete = true;
-                diagnostics.committed = true;
-                diagnostics.recoveryPath.clear();
-                errorMessage.clear();
-                return true;
-            }
-            SetLastError(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2);
-        } else {
-            SetLastError(moveError);
+        // Retain the old destination under a test backup name, then try to
+        // replace it after it has vanished.
+        if (MoveDestinationAsideForTest(destinationPath, error)) {
+            moved = ReplaceFileW(destinationPath.c_str(), temporaryPath.c_str(), nullptr, 0, nullptr, nullptr) != FALSE;
+            if (!moved) error = ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
         }
-    } else if (destinationAttributes != INVALID_FILE_ATTRIBUTES &&
-        ReplaceFileW(destinationPath.c_str(), temporaryPath.c_str(), nullptr, 0, nullptr, nullptr)) {
-        injectLateReplaceError = WindowsSaveFaultRequested(L"replace-after-commit");
-        if (!injectLateReplaceError) {
-            diagnostics.failureStage = SaveFailureStage::None;
-            diagnostics.win32Error = ERROR_SUCCESS;
-            diagnostics.outputComplete = true;
-            diagnostics.committed = true;
-            diagnostics.recoveryPath.clear();
-            errorMessage.clear();
-            return true;
-        }
-        // Deterministically exercise the ambiguous late-error path after the
-        // real replacement has already moved the complete temp to destination.
-        SetLastError(ERROR_UNABLE_TO_REMOVE_REPLACED);
+    } else if (destinationAttributes != INVALID_FILE_ATTRIBUTES) {
+        moved = ReplaceFileW(destinationPath.c_str(), temporaryPath.c_str(), nullptr, 0, nullptr, nullptr) != FALSE;
+        if (!moved) error = GetLastError();
     }
 
-    DWORD error = GetLastError();
-    if (haveIdentity && SameFileIdentity(destinationPath, tempVolume, tempIndexHigh, tempIndexLow)) {
-        diagnostics.failureStage = SaveFailureStage::None;
-        diagnostics.win32Error = ERROR_SUCCESS;
-        diagnostics.outputComplete = true;
-        diagnostics.committed = true;
-        diagnostics.recoveryPath = destinationPath;
-        errorMessage.clear();
-        return true;
-    }
-    const bool destinationMissing = GetFileAttributesW(destinationPath.c_str()) == INVALID_FILE_ATTRIBUTES;
-    const bool temporaryStillExists = GetFileAttributesW(temporaryPath.c_str()) != INVALID_FILE_ATTRIBUTES;
-    const bool preserveDestructiveRecovery = error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
-        destinationMissing && temporaryStillExists;
-    if (!preserveDestructiveRecovery && !injectReplacementFailure && !injectLateReplaceError &&
-        RenameWithPosixSemantics(temporaryPath, destinationPath, error)) {
-        diagnostics.failureStage = SaveFailureStage::None;
-        diagnostics.win32Error = ERROR_SUCCESS;
-        diagnostics.outputComplete = true;
-        diagnostics.committed = true;
-        diagnostics.recoveryPath.clear();
-        errorMessage.clear();
-        return true;
-    }
-    if (!preserveDestructiveRecovery && !injectReplacementFailure && !injectLateReplaceError &&
-        (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_PARAMETER)) {
-        if (MoveFileExW(temporaryPath.c_str(), destinationPath.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            diagnostics.failureStage = SaveFailureStage::None;
-            diagnostics.win32Error = ERROR_SUCCESS;
-            diagnostics.outputComplete = true;
-            diagnostics.committed = true;
-            diagnostics.recoveryPath.clear();
-            errorMessage.clear();
-            return true;
+    if (!moved && !injectReplacementFailure) {
+        // Some failures are returned after replacement. Never retry a
+        // completed save or overwrite evidence of a displaced destination.
+        if (destinationIsOutput()) return committed(true);
+        const bool displaced = error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
+            GetFileAttributesW(destinationPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(temporaryPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!displaced) {
+            moved = RenameWithPosixSemantics(temporaryPath, destinationPath, error);
+            if (!moved && (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+                    error == ERROR_INVALID_PARAMETER)) {
+                moved = MoveFileExW(temporaryPath.c_str(), destinationPath.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+                if (!moved) error = GetLastError();
+            }
         }
-        error = GetLastError();
     }
+
+    if (moved) {
+        if (!injectLateError) return committed(false);
+        // Exercise the same reconciliation after any successful rename,
+        // including Save As to a previously nonexistent file.
+        error = ERROR_UNABLE_TO_REMOVE_REPLACED;
+    }
+    const bool temporaryStillExists = GetFileAttributesW(temporaryPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!temporaryStillExists && destinationIsOutput()) return committed(true);
     diagnostics.failureStage = SaveFailureStage::Replace;
     diagnostics.win32Error = error;
     diagnostics.committed = false;
     diagnostics.outputComplete = true;
-    const DWORD attributes = GetFileAttributesW(temporaryPath.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES) {
-        diagnostics.recoveryPath = temporaryPath;
-    } else if (haveIdentity && SameFileIdentity(destinationPath, tempVolume, tempIndexHigh, tempIndexLow)) {
-        // The rename reached the destination even though Windows returned an
-        // error. Report the committed state accurately instead of encouraging
-        // the caller to retry a save that has already replaced the file.
-        diagnostics.failureStage = SaveFailureStage::None;
-        diagnostics.win32Error = ERROR_SUCCESS;
-        diagnostics.committed = true;
-        diagnostics.recoveryPath = destinationPath;
-        errorMessage.clear();
-        return true;
-    } else {
-        diagnostics.recoveryPath.clear();
-    }
+    if (temporaryStillExists) diagnostics.recoveryPath = temporaryPath;
+    else diagnostics.recoveryPath.clear();
     errorMessage = FormatWindowsSaveError(diagnostics, L"The complete save output could not replace the destination.");
     return false;
 }
@@ -440,16 +407,23 @@ const wchar_t* SaveFailureStageName(SaveFailureStage stage)
     return L"unknown";
 }
 
+void EnableWindowsSaveFaultsForTesting()
+{
+    // Called at automation startup, before creating windows or worker threads.
+    gSaveFaultsEnabled = true;
+}
+
 bool WindowsSaveFaultRequested(const wchar_t* stage)
 {
+    if (!gSaveFaultsEnabled) return false;
     wchar_t configured[32]{};
-    if (GetEnvironmentVariableW(L"CLASSIC_NOTEPAD_TEST_SAVE_FAULT", configured,
-            static_cast<DWORD>(std::size(configured))) == 0U) {
-        return false;
-    }
-    if (std::wstring(configured) != stage) return false;
-    if (std::wstring(stage) == L"reopen") return !gReopenFaultInjected.exchange(true);
-    if (std::wstring(stage) == L"replace-destination-moved") {
+    const DWORD length = GetEnvironmentVariableW(L"CLASSIC_NOTEPAD_TEST_SAVE_FAULT", configured,
+        static_cast<DWORD>(std::size(configured)));
+    if (length == 0 || length >= std::size(configured)) return false;
+    const std::wstring_view fault(configured, length);
+    if (fault != stage) return false;
+    if (fault == L"reopen") return !gReopenFaultInjected.exchange(true);
+    if (fault == L"replace-destination-moved") {
         return !gDestructiveReplacementFaultInjected.exchange(true);
     }
     return true;

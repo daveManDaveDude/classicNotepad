@@ -7,10 +7,6 @@
 #include <cwchar>
 #include <string>
 
-#ifndef CLASSIC_NOTEPAD_ICON_PATH
-#define CLASSIC_NOTEPAD_ICON_PATH "assets/icons/classic_notepad_large_transparent.png"
-#endif
-
 namespace classic_notepad::linux_ui {
 namespace {
 
@@ -146,9 +142,15 @@ GtkWidget* CreateDialogContent(GtkWidget* dialog)
 
 GtkWidget* CreateAboutIcon()
 {
-    GtkWidget* image = g_file_test(CLASSIC_NOTEPAD_ICON_PATH, G_FILE_TEST_EXISTS)
-        ? gtk_image_new_from_file(CLASSIC_NOTEPAD_ICON_PATH)
-        : gtk_image_new_from_icon_name("accessories-text-editor-symbolic");
+    static constexpr unsigned char icon[] = {
+#include "app_icon.inc"
+    };
+    GBytes* bytes = g_bytes_new_static(icon, sizeof(icon));
+    GdkTexture* texture = gdk_texture_new_from_bytes(bytes, nullptr);
+    g_bytes_unref(bytes);
+    GtkWidget* image = texture ? gtk_image_new_from_paintable(GDK_PAINTABLE(texture))
+                               : gtk_image_new_from_icon_name("accessories-text-editor-symbolic");
+    g_clear_object(&texture);
     gtk_image_set_pixel_size(GTK_IMAGE(image), 72);
     gtk_widget_set_size_request(image, 72, 72);
     gtk_widget_set_valign(image, GTK_ALIGN_START);

@@ -1256,7 +1256,7 @@ std::string HandleCommand(
         const auto endY = GetNumber(request, "endY");
         if (!startX.has_value() || !startY.has_value() || !endX.has_value() || !endY.has_value() ||
             !app.AutomationSendEditorDrag(static_cast<int>(*startX), static_cast<int>(*startY),
-                static_cast<int>(*endX), static_cast<int>(*endY))) {
+                static_cast<int>(*endX), static_cast<int>(*endY), GetBool(request, "shift", false))) {
             return BuildErrorResponse(id, L"Ordinary-editor drag input could not be delivered.");
         }
         ResponseWriter response(id, true);

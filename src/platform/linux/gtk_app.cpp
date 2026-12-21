@@ -911,7 +911,9 @@ GtkNotepadApp::~GtkNotepadApp()
 
 int GtkNotepadApp::Run(int argc, char** argv)
 {
-    application_ = gtk_application_new("dev.classicnotepad.gtk", G_APPLICATION_DEFAULT_FLAGS);
+    // Each invocation owns one document. Otherwise a running instance
+    // receives activation but never sees the second process's file path.
+    application_ = gtk_application_new("dev.classicnotepad.gtk", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(application_, "activate", G_CALLBACK(OnActivate), this);
 
     const int status = g_application_run(G_APPLICATION(application_), argc, argv);
@@ -922,7 +924,7 @@ int GtkNotepadApp::RunAutomation(bool visible)
 {
     automationMode_ = true;
     automationVisible_ = visible;
-    application_ = gtk_application_new("dev.classicnotepad.gtk.automation", G_APPLICATION_DEFAULT_FLAGS);
+    application_ = gtk_application_new("dev.classicnotepad.gtk.automation", G_APPLICATION_NON_UNIQUE);
 
     GError* error = nullptr;
     if (!g_application_register(G_APPLICATION(application_), nullptr, &error)) {

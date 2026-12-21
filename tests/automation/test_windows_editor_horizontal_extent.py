@@ -74,8 +74,12 @@ class WindowsEditorHorizontalExtentTests(unittest.TestCase):
             anchor_state = app.command("getEditorWidthState")["editorWidth"]
             anchor = anchor_state["horizontalAnchorPixels"]
             self.assertGreater(anchor, 0, anchor_state)
-            self.assertEqual(anchor_state["nativeHorizontalOffset"], 8, anchor_state)
-            self.assertEqual(anchor_state["horizontalScrollUnit"], 7, anchor_state)
+            if anchor_state["windowDpi"] == 96:
+                self.assertEqual(anchor_state["nativeHorizontalOffset"], 8, anchor_state)
+                self.assertEqual(anchor_state["horizontalScrollUnit"], 7, anchor_state)
+            self.assertEqual(anchor_state["nativeHorizontalOffset"], anchor, anchor_state)
+            self.assertEqual(anchor_state["customHorizontalOffset"], 1, anchor_state)
+            self.assertGreater(anchor_state["horizontalScrollUnit"], 0, anchor_state)
             self.assertLessEqual(
                 abs(anchor_state["customHorizontalOffsetPixels"] - anchor_state["nativeHorizontalOffset"]),
                 anchor_state["horizontalScrollUnit"], anchor_state

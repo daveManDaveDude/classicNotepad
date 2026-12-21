@@ -8,6 +8,7 @@
 #include "resource.h"
 #include "spell_text_utils.h"
 #include "windows_menu_text.h"
+#include "windows_save_transaction.h"
 #include "../../text_search_semantics.h"
 #include "text_metadata.h"
 
@@ -1286,13 +1287,8 @@ void ApplyDarkTitleBar(HWND window, bool useDarkMode)
 
 int ScalePixelsForWindow(HWND window, int pixels)
 {
-    HDC deviceContext = GetDC(window);
-    const int dpiY = deviceContext != nullptr ? std::max(1, GetDeviceCaps(deviceContext, LOGPIXELSY)) : 96;
-    if (deviceContext != nullptr) {
-        ReleaseDC(window, deviceContext);
-    }
-
-    return std::max(1, MulDiv(pixels, dpiY, 96));
+    const UINT dpi = window != nullptr ? GetDpiForWindow(window) : GetDpiForSystem();
+    return std::max(1, MulDiv(pixels, dpi != 0 ? static_cast<int>(dpi) : 96, 96));
 }
 
 SIZE MeasureText(HDC deviceContext, const std::wstring& text)
@@ -1710,17 +1706,31 @@ bool RegisterMessageDialogClass(HINSTANCE instance)
     return RegisterClassExW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-POINT GetCenteredMessageDialogPosition(HWND owner, int width, int height)
+RECT MonitorWorkArea(HWND owner)
 {
-    RECT workArea{};
     MONITORINFO monitorInfo{};
     monitorInfo.cbSize = sizeof(monitorInfo);
     if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitorInfo)) {
-        workArea = monitorInfo.rcWork;
-    } else {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+        return monitorInfo.rcWork;
     }
+    RECT workArea{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    return workArea;
+}
 
+RECT FitWindowToWorkArea(RECT frame, RECT work)
+{
+    if (IsRectEmpty(&work)) return frame;
+    const LONG width = std::min(frame.right - frame.left, work.right - work.left);
+    const LONG height = std::min(frame.bottom - frame.top, work.bottom - work.top);
+    const LONG left = std::clamp(frame.left, work.left, work.right - width);
+    const LONG top = std::clamp(frame.top, work.top, work.bottom - height);
+    return {left, top, left + width, top + height};
+}
+
+POINT GetCenteredMessageDialogPosition(HWND owner, int width, int height)
+{
+    const RECT workArea = MonitorWorkArea(owner);
     RECT ownerRect = workArea;
     if (owner != nullptr && IsWindow(owner)) {
         GetWindowRect(owner, &ownerRect);
@@ -2211,6 +2221,7 @@ int ClassicNotepadApp::Run(int showCommand, const std::wstring& initialFilePath)
 int ClassicNotepadApp::RunAutomation(int showCommand, const std::wstring& initialFilePath, bool visible)
 {
     automationMode_ = true;
+    classic_notepad::EnableWindowsSaveFaultsForTesting();
 
     const int automationShowCommand = visible ? showCommand : SW_HIDE;
     if (!RegisterMainWindowClass() || !CreateMainWindow(automationShowCommand)) {
@@ -2305,8 +2316,8 @@ bool ClassicNotepadApp::CreateMainWindow(int showCommand)
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        900,
-        650,
+        ScalePixelsForWindow(nullptr, 900),
+        ScalePixelsForWindow(nullptr, 650),
         nullptr,
         nullptr,
         instance_,
@@ -2314,6 +2325,17 @@ bool ClassicNotepadApp::CreateMainWindow(int showCommand)
 
     if (mainWindow_ == nullptr) {
         return false;
+    }
+
+    // Keep the position Windows chose for this launch, adjusting only what
+    // would fall off a smaller display or under the taskbar at high DPI.
+    RECT frame{};
+    if (GetWindowRect(mainWindow_, &frame)) {
+        const RECT fit = FitWindowToWorkArea(frame, MonitorWorkArea(mainWindow_));
+        if (!EqualRect(&frame, &fit)) {
+            SetWindowPos(mainWindow_, nullptr, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
     if (menuFont_ == nullptr) {
@@ -2575,7 +2597,7 @@ HWND ClassicNotepadApp::CreateStatusBar()
 
 int ClassicNotepadApp::GetMenuBarHeight() const
 {
-    return std::max(24, GetSystemMetrics(SM_CYMENU));
+    return std::max(ScalePixelsForWindow(mainWindow_, 24), GetSystemMetrics(SM_CYMENU));
 }
 
 HMENU ClassicNotepadApp::ActiveMenu() const
@@ -2622,6 +2644,7 @@ RECT ClassicNotepadApp::GetMenuBarItemRect(int index) const
     HGDIOBJ previousFont = SelectObject(
         deviceContext,
         menuFont_ != nullptr ? menuFont_ : GetStockObject(DEFAULT_GUI_FONT));
+    const int padding = ScalePixelsForWindow(menuBar_, kMenuHorizontalPadding);
     int x = clientRect.left;
     for (int itemIndex = 0; itemIndex <= index; ++itemIndex) {
         const std::wstring text = classic_notepad::windows::StripMenuMnemonics(
@@ -2631,7 +2654,7 @@ RECT ClassicNotepadApp::GetMenuBarItemRect(int index) const
             GetTextExtentPoint32W(deviceContext, text.c_str(), static_cast<int>(text.size()), &textSize);
         }
 
-        const int itemWidth = textSize.cx + (kMenuHorizontalPadding * 2);
+        const int itemWidth = textSize.cx + (padding * 2);
         if (itemIndex == index) {
             itemRect = RECT{ x, clientRect.top, x + itemWidth, clientRect.bottom };
             break;
@@ -2703,8 +2726,9 @@ void ClassicNotepadApp::PaintMenuBar(HDC deviceContext) const
         }
 
         RECT textRect = itemRect;
-        textRect.left += kMenuHorizontalPadding;
-        textRect.right -= kMenuHorizontalPadding;
+        const int padding = ScalePixelsForWindow(menuBar_, kMenuHorizontalPadding);
+        textRect.left += padding;
+        textRect.right -= padding;
         const std::wstring text = classic_notepad::windows::StripMenuMnemonics(
             GetTopLevelMenuText(index));
         SetTextColor(
@@ -5051,7 +5075,8 @@ RECT ClassicNotepadApp::GetCustomScrollBarThumbRect(ScrollBarOrientation orienta
     }
 
     int thumbLength = MulDiv(trackLength, std::min(page, range), range);
-    thumbLength = std::clamp(thumbLength, std::min(trackLength, kMinimumScrollThumbLength), trackLength);
+    const int minimumThumb = ScalePixelsForWindow(scrollBar, kMinimumScrollThumbLength);
+    thumbLength = std::clamp(thumbLength, std::min(trackLength, minimumThumb), trackLength);
 
     const int movableLength = std::max(0, trackLength - thumbLength);
     const int scrollableRange = std::max(1, maxPosition - minimum);
@@ -8397,19 +8422,31 @@ ClassicNotepadApp::AutomationEditorWidthState ClassicNotepadApp::AutomationGetEd
     return state;
 }
 
+bool ClassicNotepadApp::ResizeEditorViewportForTesting(int width, int height)
+{
+    const HWND target = IsLargeFileMode() ? largeFileView_->Window() : editor_;
+    if (!mainWindow_ || !target || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        return false;
+    }
+    // Resize the host until its text area, excluding menus, status and scroll
+    // bars at the current DPI, matches the requested size. A direct child
+    // resize would be undone on the next layout pass.
+    for (int pass = 0; pass < 4; ++pass) {
+        ResizeEditor();
+        RECT client{}, frame{};
+        if (!GetClientRect(target, &client) || !GetWindowRect(mainWindow_, &frame)) return false;
+        if (width == client.right && height == client.bottom) return true;
+        if (!SetWindowPos(mainWindow_, nullptr, 0, 0,
+                width + frame.right - frame.left - client.right,
+                height + frame.bottom - frame.top - client.bottom,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return false;
+    }
+    return false;
+}
+
 bool ClassicNotepadApp::AutomationSetEditorViewportSize(int width, int height)
 {
-    if (mainWindow_ == nullptr || editor_ == nullptr || IsLargeFileMode() || width <= 0 || height <= 0 ||
-        width > 16384 || height > 16384) {
-        return false;
-    }
-    if (!SetWindowPos(
-            mainWindow_, nullptr, 0, 0, width, height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
-        return false;
-    }
-    ResizeEditor();
-    return true;
+    return !IsLargeFileMode() && ResizeEditorViewportForTesting(width, height);
 }
 
 bool ClassicNotepadApp::AutomationSendEditorHorizontalScroll(UINT command, int trackPosition)
@@ -8567,20 +8604,21 @@ bool ClassicNotepadApp::AutomationClickEditorClientPoint(int x, int y)
     return true;
 }
 
-bool ClassicNotepadApp::AutomationSendEditorDrag(int startX, int startY, int endX, int endY)
+bool ClassicNotepadApp::AutomationSendEditorDrag(int startX, int startY, int endX, int endY, bool shift)
 {
     if (editor_ == nullptr || IsLargeFileMode() || !IsWindow(editor_)) return false;
     const auto point = [](int x, int y) {
         return MAKELPARAM(static_cast<short>(x), static_cast<short>(y));
     };
-    SendMessageW(editor_, WM_LBUTTONDOWN, MK_LBUTTON, point(startX, startY));
+    const WPARAM modifiers = shift ? MK_SHIFT : 0;
+    SendMessageW(editor_, WM_LBUTTONDOWN, MK_LBUTTON | modifiers, point(startX, startY));
     constexpr int steps = 8;
-    for (int step = 1; step <= steps; ++step) {
+    for (int step = 1; step <= steps && (startX != endX || startY != endY); ++step) {
         const int x = startX + (endX - startX) * step / steps;
         const int y = startY + (endY - startY) * step / steps;
-        SendMessageW(editor_, WM_MOUSEMOVE, MK_LBUTTON, point(x, y));
+        SendMessageW(editor_, WM_MOUSEMOVE, MK_LBUTTON | modifiers, point(x, y));
     }
-    SendMessageW(editor_, WM_LBUTTONUP, 0, point(endX, endY));
+    SendMessageW(editor_, WM_LBUTTONUP, modifiers, point(endX, endY));
     UpdateStatusBar();
     UpdateScrollBars();
     return true;
@@ -9411,20 +9449,7 @@ bool ClassicNotepadApp::AutomationSendEditorContextMenu(int x, int y, bool keybo
 
 bool ClassicNotepadApp::AutomationSetLargeFileViewportSize(int width, int height)
 {
-    if (!largeFileView_ || width <= 0 || height <= 0 || width > 32767 || height > 32767) return false;
-    // Resize the real host. Directly resizing just the child races the
-    // host's next scrollbar layout, which restores the previous dimensions.
-    for (int pass = 0; pass < 4; ++pass) {
-        UpdateLargeFileScrollBars(true);
-        RECT client{}, frame{};
-        if (!GetClientRect(largeFileView_->Window(), &client) || !GetWindowRect(mainWindow_, &frame)) return false;
-        if (width == client.right && height == client.bottom) return true;
-        if (!SetWindowPos(mainWindow_, nullptr, 0, 0,
-                width + frame.right - frame.left - client.right,
-                height + frame.bottom - frame.top - client.bottom,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return false;
-    }
-    return false;
+    return IsLargeFileMode() && ResizeEditorViewportForTesting(width, height);
 }
 
 bool ClassicNotepadApp::AutomationGetLargeFileTextRange(
@@ -10462,7 +10487,7 @@ LRESULT ClassicNotepadApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lPa
         return 0;
 
     case WM_GETMINMAXINFO:
-        if (automationMode_ && IsLargeFileMode()) {
+        if (automationMode_) {
             // Exercise wide editor layouts even on a smaller test display.
             auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
             limits->ptMaxTrackSize = {32767, 32767};

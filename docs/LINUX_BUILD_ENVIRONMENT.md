@@ -1,7 +1,5 @@
 # Linux Build Environment
 
-Date: 2026-04-26
-
 This project builds the native GTK target on Ubuntu through WSL from the Windows repository checkout. The expected distro for current verification is `Ubuntu-24.04`.
 
 ## Required Host Setup
@@ -33,6 +31,17 @@ Package purpose:
 - `libspelling-1-dev`: optional GTK4 spelling integration, backed by Enchant.
 - `hunspell-en-gb`: British English dictionary used by the Linux spelling provider.
 - `python3`: runs the cross-platform automation suite on Linux.
+
+## Running the compiled app
+
+A Release build with spelling enabled needs GTK4 and libspelling on the target computer. On Ubuntu 24.04, install the runtime packages and run the executable in a graphical session such as WSLg.
+
+```bash
+sudo apt install libgtk-4-1 libspelling-1-1 hunspell-en-gb
+./ClassicNotepadGtk
+```
+
+To open a file in a new window, pass its path as the first argument. The About dialog uses the icon built into the executable.
 
 ## Build And Test
 
