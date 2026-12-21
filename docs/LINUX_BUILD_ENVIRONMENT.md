@@ -124,4 +124,4 @@ The first command should print the installed `libspelling` version. The second r
 
 The `LinuxSpellingProbe` CTest target validates the configured dictionary with `teh colour centre recieve` and records US variant behavior. On the current Ubuntu-24.04 WSL environment, `color` and `center` are reported as misspellings by the selected `en_GB` dictionary.
 
-If `wsl.exe` reports access denied from the Codex desktop sandbox, rerun the same PowerShell build command with approval. The build script itself does not need network access after Ubuntu packages are installed.
+The build script works offline once the Ubuntu packages are installed.

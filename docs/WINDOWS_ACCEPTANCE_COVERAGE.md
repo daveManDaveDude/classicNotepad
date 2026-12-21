@@ -1,6 +1,6 @@
 # Windows Acceptance Coverage Ledger
 
-This is an evidence map for the 17 rows in [Section 6 of the historical Windows reliability review](WINDOWS_RELIABILITY_REVIEW_AND_PLAN.md#6-acceptance-matrix). It records what the retained evidence demonstrates and where it does not meet the full matrix. It does not run or certify the full qualification matrix, define a supported-Windows set, or close a platform gate. The current high-level dispositions are in [Windows reliability status](WINDOWS_RELIABILITY_STATUS.md).
+This maps the 17 areas from the October 2026 Windows review to the tests run at that time and their remaining gaps. See [Windows reliability status](WINDOWS_RELIABILITY_STATUS.md) for a summary.
 
 The [E13 current-host qualification baseline](WINDOWS_QUALIFICATION_BASELINE.md) records a fresh Release configure/build and 11/11 CTest pass. Its historical E10 Full reuse check remains pending because the fresh executable hash differs; it does not change any matrix row to qualified.
 

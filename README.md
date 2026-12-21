@@ -442,7 +442,7 @@ assets/
   icons/                     Application icon resources
 
 docs/
-  README.md                  Index for planning, research, and review notes
+  README.md                  Build and test notes
   LINUX_BUILD_ENVIRONMENT.md Ubuntu/WSL setup and Linux verification commands
 
 tests/
