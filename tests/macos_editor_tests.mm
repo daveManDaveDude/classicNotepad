@@ -24,6 +24,15 @@ void Key(MacLargeFileView* view, unichar key, NSEventModifierFlags flags = 0)
         charactersIgnoringModifiers:chars isARepeat:NO keyCode:0]];
 }
 
+void ClickFirstRow(MacLargeFileView* view, CGFloat x)
+{
+    const NSPoint point = [view convertPoint:NSMakePoint(x, NSMinY(view.visibleRect) + 8) toView:nil];
+    [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:point modifierFlags:0
+        timestamp:0 windowNumber:view.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+    [view mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:point modifierFlags:0
+        timestamp:0 windowNumber:view.window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:0]];
+}
+
 void TestEditor(const fs::path& root)
 {
     const auto path = root / "source.txt";
@@ -77,15 +86,45 @@ void TestEditor(const fs::path& root)
     Expect(view.lineCount == 4 && view.maximumLineColumns == 131079, "Delete joins rows and updates the maximum");
     [view undo:nil];
     Expect(view.maximumLineColumns == 131075 && view.caretPosition == 131071, "Undo restores the old width and caret");
-    const NSPoint point = [view convertPoint:NSMakePoint(NSMaxX(view.visibleRect) - 50, 8) toView:nil];
-    [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:point modifierFlags:0
-        timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
-    [view mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:point modifierFlags:0
-        timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:0]];
+    ClickFirstRow(view, NSMaxX(view.visibleRect) - 50);
     Expect(view.caretPosition > 131050 && view.caretPosition < 131071, "Click uses the horizontally scrolled row");
     const auto clicked = view.caretPosition;
     [view setWordWrapEnabled:YES];
     Expect(view.caretPosition == clicked && view.visibleRect.origin.y > 0, "Wrapping keeps the far caret visible");
+    [view scrollVertical:5 track:48000];
+    const auto reading = view.viewportStart;
+    Expect(reading <= 48000 && view.viewportEnd > 48000, "Thumb enters the middle of a single line");
+    [view setEditorFont:[NSFont fontWithName:@"Helvetica" size:17]];
+    [window setContentSize:NSMakeSize(260, 180)];
+    Expect(view.viewportStart <= reading && view.viewportEnd > reading && view.caretPosition == clicked,
+        "A proportional font and narrower window keep the reading position away from the caret");
+    [view setWordWrapEnabled:NO];
+    Expect(view.visibleRect.origin.x > 65536, "Unwrapping reveals the same passage horizontally");
+    [view setWordWrapEnabled:YES];
+    Expect(view.viewportStart <= reading && view.viewportEnd > reading && view.caretPosition == clicked,
+        "Restoring wrap keeps the visible text and offscreen caret");
+
+    const auto firstRow = view.viewportStart;
+    ClickFirstRow(view, NSMaxX(view.visibleRect) - 1);
+    const auto secondRow = view.caretPosition;
+    Expect(secondRow > firstRow && secondRow < view.viewportEnd, "Click reaches the soft break");
+    Key(view, NSLeftArrowFunctionKey, NSEventModifierFlagCommand);
+    Expect(view.caretPosition == firstRow, "Command+Left stays on the clicked row at a soft break");
+    Key(view, NSDownArrowFunctionKey, NSEventModifierFlagShift);
+    Expect(view.selectionStart == firstRow && view.caretPosition == secondRow,
+        "Shift+Down selects exactly the measured first row");
+    Key(view, NSUpArrowFunctionKey, NSEventModifierFlagShift);
+    Expect(view.caretPosition == firstRow && view.selectionEnd == firstRow, "Shift+Up restores the starting caret");
+    [view setWordWrapEnabled:NO];
+    const auto left = NSMinX(view.visibleRect);
+    ClickFirstRow(view, NSMaxX(view.visibleRect) - 24);
+    Expect(view.caretPosition > firstRow && NSMinX(view.visibleRect) == left,
+        "Clicking a visible proportional glyph does not scroll the unwrapped line");
+    [view setWordWrapEnabled:YES];
+    Expect([view setSelectionStart:3 end:1 error:error], "Select the emoji in reverse");
+    [window setContentSize:frame.size];
+    Expect(view.caretPosition == 1 && view.selectionEnd == 3 && !view.isModified,
+        "Resize preserves reverse selection and clean state");
     Key(view, NSDownArrowFunctionKey, NSEventModifierFlagCommand);
     Expect(view.caretPosition == view.characterCount && view.caretLine == 4, "Command+Down reaches EOF");
     [view setWordWrapEnabled:NO];

@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 
 #include "document.h"
+#include "large_file_scroll.h"
 
 #include <cstdint>
 #include <string>
@@ -40,6 +41,13 @@
 - (std::uint64_t)lineCount;
 - (std::uint64_t)maximumLineColumns;
 - (std::uint64_t)topVisibleLine;
+- (std::uint64_t)viewportStart;
+- (std::uint64_t)viewportEnd;
+- (std::uint64_t)layoutDecodedUnits;
+- (std::uint64_t)layoutMeasuredUnits;
+- (classic_notepad::LargeFileScrollMapping)verticalMapping;
+- (int)verticalPosition;
+- (void)scrollVertical:(int)command track:(std::uint64_t)track;
 - (std::uint64_t)pieceCount;
 - (std::uint64_t)insertedBufferBytes;
 - (std::uint64_t)firstUsableMilliseconds;

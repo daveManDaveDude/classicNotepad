@@ -322,6 +322,8 @@ static CGFloat PointsFromThousandths(int thousandths)
     bool _closingWindow;
     bool _installingText;
     NSUInteger _activeCaret;
+    NSUInteger _readingAnchor;
+    NSRect _readingViewport;
     NSString* _savedText;
     TextLocations _locations;
     TextLocation _totals;
@@ -345,7 +347,8 @@ static CGFloat PointsFromThousandths(int thousandths)
         _document.ResetUntitled();
         _automationMode = automationMode;
         _automationVisible = automationVisible;
-        _wordWrap = false;
+        _wordWrap = true;
+        _readingAnchor = NSNotFound;
         _statusBarVisible = true;
         _fontDescription = L"Menlo 13";
         _findMatchCase = false;
@@ -415,12 +418,22 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (void)textStorage:(NSTextStorage*)storage didProcessEditing:(NSTextStorageEditActions)actions
     range:(NSRange)range changeInLength:(NSInteger)delta
 {
-    if (actions & NSTextStorageEditedCharacters) _locations.Invalidate(range.location);
+    if (actions & NSTextStorageEditedCharacters) {
+        _locations.Invalidate(range.location);
+        _readingAnchor = NSNotFound;
+    }
 }
 
 - (void)textDidChange:(NSNotification*)notification
 {
     if (_installingText || [self largeFileMode]) return;
+    [self refreshOrdinaryDocument];
+}
+
+// AppKit can finish an Undo group without a final textDidChange notification.
+// Read the restored string once the undo manager has applied the whole edit.
+- (void)refreshOrdinaryDocument
+{
     NSString* text = self.textView.string;
     _totals = _locations.At(text, text.length);
     _document.SetModified(![text isEqualToString:_savedText ?: @""]);
@@ -617,7 +630,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     [self.scrollView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
     [self.scrollView setBorderType:NSNoBorder];
     [self.scrollView setHasVerticalScroller:YES];
-    [self.scrollView setHasHorizontalScroller:YES];
+    [self.scrollView setHasHorizontalScroller:!_wordWrap];
     [self.scrollView setAutohidesScrollers:NO];
 
     NSSize contentSize = [self.scrollView contentSize];
@@ -708,7 +721,14 @@ static CGFloat PointsFromThousandths(int thousandths)
 - (BOOL)loadPath:(const std::wstring&)path error:(std::wstring&)error
 {
     std::uint64_t size = 0;
-    if ([MacLargeFileView shouldUseForPath:path size:size error:error]) {
+    const bool large = [MacLargeFileView shouldUseForPath:path size:size error:error];
+    if (!error.empty()) return NO;
+    Document::StagedLoad staged;
+    if (!large && !_document.PrepareLoad(path, staged, error)) return NO;
+    if (large || staged.NeedsLongLineEditor()) {
+        // Release the decoded probe before building the private mapped snapshot.
+        // Neither editor is replaced until the candidate has validated.
+        staged = {};
         const NSSize bounds = self.scrollView.contentSize;
         MacLargeFileView* view = [[MacLargeFileView alloc] initWithFrame:NSMakeRect(0, 0, bounds.width, bounds.height)];
         if (![view openPath:path error:error]) {
@@ -717,6 +737,7 @@ static CGFloat PointsFromThousandths(int thousandths)
         }
         auto metadata = [view metadata];
         [view setEditorFont:self.textView.font];
+        [view setWordWrapEnabled:_wordWrap];
         view.spellingEnabled = _spellingConfiguration.capability == classic_notepad::SpellCapability::Available;
         _document.CommitReadOnlyLargeFile(std::move(metadata));
         [[self.textView undoManager] removeAllActions];
@@ -731,9 +752,6 @@ static CGFloat PointsFromThousandths(int thousandths)
         if (self.window.visible) [view displayIfNeeded];
         return YES;
     }
-    if (!error.empty()) return NO;
-    Document::StagedLoad staged;
-    if (!_document.PrepareLoad(path, staged, error)) return NO;
     NSString* text = NSStringFromWide(staged.editorText);
     if (!text) {
         error = L"The document could not be converted to Unicode.";
@@ -1003,8 +1021,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     NSUndoManager* undoManager = [self.textView undoManager];
     if ([undoManager canUndo]) {
         [undoManager undo];
-        [self updateWindowTitle];
-        [self updateStatusText];
+        [self refreshOrdinaryDocument];
     }
 }
 
@@ -1015,8 +1032,7 @@ static CGFloat PointsFromThousandths(int thousandths)
     NSUndoManager* undoManager = [self.textView undoManager];
     if ([undoManager canRedo]) {
         [undoManager redo];
-        [self updateWindowTitle];
-        [self updateStatusText];
+        [self refreshOrdinaryDocument];
     }
 }
 
@@ -1342,13 +1358,26 @@ static CGFloat PointsFromThousandths(int thousandths)
 
 - (void)setWordWrap:(bool)enabled
 {
+    const bool toggled = enabled != _wordWrap;
     _wordWrap = enabled;
     if ([self largeFileMode]) {
         [self.scrollView setHasHorizontalScroller:!enabled];
         [self.largeFileView setWordWrapEnabled:enabled];
         [[NSApp mainMenu] update]; return;
     }
-    NSTextContainer* container = [self.textView textContainer];
+    NSTextView* view = self.textView;
+    NSTextContainer* container = view.textContainer;
+    NSLayoutManager* layout = view.layoutManager;
+    const BOOL preserve = toggled && view.string.length;
+    if (preserve && (_readingAnchor == NSNotFound || !NSEqualRects(_readingViewport, view.visibleRect))) {
+        // A short unwrapped document may have fewer rows than the window.
+        // Reuse the previous anchor until the user actually scrolls or edits.
+        NSPoint point = view.visibleRect.origin;
+        point.x += container.lineFragmentPadding + 1;
+        point.y += 1;
+        _readingAnchor = [layout characterIndexForPoint:point inTextContainer:container
+            fractionOfDistanceBetweenInsertionPoints:nullptr];
+    }
     if (enabled) {
         [self.textView setHorizontallyResizable:NO];
         [self.textView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
@@ -1361,6 +1390,14 @@ static CGFloat PointsFromThousandths(int thousandths)
         [container setContainerSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
         [container setWidthTracksTextView:NO];
         [[self.textView enclosingScrollView] setHasHorizontalScroller:YES];
+    }
+    if (preserve && _readingAnchor < view.string.length) {
+        [view scrollRangeToVisible:NSMakeRange(_readingAnchor, 0)];
+        const auto glyph = [layout glyphIndexForCharacterAtIndex:_readingAnchor];
+        const auto rect = [layout boundingRectForGlyphRange:NSMakeRange(glyph, 1) inTextContainer:container];
+        [view scrollPoint:NSMakePoint(enabled ? 0 : std::max<CGFloat>(0, NSMinX(rect) - container.lineFragmentPadding),
+            NSMinY(rect))];
+        _readingViewport = view.visibleRect;
     }
     [[NSApp mainMenu] update];
 }
@@ -1414,9 +1451,9 @@ static CGFloat PointsFromThousandths(int thousandths)
     const auto column = mapped ? [self.largeFileView caretColumn] + 1 : location.column;
     const auto count = mapped ? [self.largeFileView displayedCharacterCount] : _totals.characters;
     return L"Ln " + classic_notepad::FormatNumberWithSeparators(line) +
-        L", Col " + classic_notepad::FormatNumberWithSeparators(column) + L"  " +
-        classic_notepad::FormatCharacterCount(count) + L"  " +
-        classic_notepad::FormatLineEnding(_document.LineEnding()) + L"  " +
+        L", Col " + classic_notepad::FormatNumberWithSeparators(column) + L" | " +
+        classic_notepad::FormatCharacterCount(count) + L" | " +
+        classic_notepad::FormatLineEnding(_document.LineEnding()) + L" | " +
         classic_notepad::FormatEncoding(_document.Encoding());
 }
 
@@ -1626,6 +1663,11 @@ public:
     bool SetSelection(std::size_t start, std::size_t end) override { return [delegate_ setSelectionStart:start end:end]; }
     void SelectAll() override { [delegate_.scrollView.documentView selectAll:nil]; }
     void Undo() override { [delegate_ undo:nil]; }
+    void Redo() override { [delegate_ redo:nil]; }
+    void ScrollVertical(int command, std::uint64_t track) override
+    {
+        [delegate_.largeFileView scrollVertical:command track:track];
+    }
     void DeleteSelection() override { [delegate_ deleteSelectionForAutomation]; }
     void Delete(bool backward) override { [delegate_ deleteForAutomation:backward]; }
     bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool searchDown) override
@@ -1725,6 +1767,15 @@ public:
         state.selectionStart = view.selectionStart;
         state.selectionEnd = view.selectionEnd;
         state.topLine = view.topVisibleLine;
+        state.wordWrap = view.wordWrapEnabled;
+        state.viewportStart = view.viewportStart;
+        state.viewportEnd = view.viewportEnd;
+        state.decodedUnits = view.layoutDecodedUnits;
+        state.measuredUnits = view.layoutMeasuredUnits;
+        const auto mapping = view.verticalMapping;
+        state.verticalRangeMaximum = mapping.RangeMaximum();
+        state.verticalPage = mapping.Page();
+        state.verticalPosition = view.verticalPosition;
         state.pieceCount = view.pieceCount;
         state.insertedBufferBytes = view.insertedBufferBytes;
         state.firstUsableMilliseconds = view.firstUsableMilliseconds;

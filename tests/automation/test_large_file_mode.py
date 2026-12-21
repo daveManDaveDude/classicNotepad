@@ -14,6 +14,27 @@ def utf16_units(value: str) -> int:
     return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
+def write_coordinate_file(path: Path):
+    mib = 1024 * 1024
+    sizes = (67, 46, 28, 9)
+    coordinates = b"-5.013492 51.153201, -4.923344 51.23456, -3.222234 51.11243, " * 16384
+    marker = b"deep-marker"
+    deep = 34 * mib
+    second = sizes[0] * mib
+    length = sum(sizes) * mib
+    with path.open("wb") as output:
+        for i, size in enumerate(sizes):
+            suffix = b"))\r\n" if i < 3 else b"))"
+            remaining = size * mib - len(suffix)
+            while remaining:
+                remaining -= output.write(coordinates[:remaining])
+            output.write(suffix)
+        output.seek(deep)
+        output.write(marker)
+
+    return marker, deep, second, length
+
+
 def _save_gate_name(process_id: int, suffix: str) -> str:
     return rf"Local\ClassicNotepadA2SaveGate-{process_id}-{suffix}"
 
@@ -1872,7 +1893,7 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertEqual(bottom_after_resize["topLine"], bottom_after_resize["maximumTopLine"])
                 assert_scroll_info(bottom_after_resize)
 
-    @unittest.skipUnless(automation_platform() in ("windows", "linux"), "Windows and Linux mapped editors")
+    @unittest.skipUnless(automation_platform() in ("windows", "linux", "macos"), "Mapped editors")
     def test_long_line_below_size_threshold_opens_edits_and_returns_to_native(self):
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as folder:
             source = Path(folder) / "long.txt"
@@ -1908,29 +1929,47 @@ class LargeFileModeTests(unittest.TestCase):
                 self.assertEqual(app.command("getText")["text"], "one\r\ntwo\r\n")
                 app.command("printToTestSink", path=str(sink))
                 self.assertTrue(sink.exists())
+                if automation_platform() == "macos":
+                    # AppKit uses the user's session preference in both editors.
+                    app.command("setWordWrap", enabled=False)
+                    for width, mapped in ((131071, False), (131072, True)):
+                        source.write_bytes(b"x" * width + b"\n")
+                        app.command("openFile", path=str(source))
+                        self.assertEqual(app.command("getLargeFileState")["largeFile"]["active"], mapped)
+                        self.assertFalse(app.command("getWordWrap")["enabled"])
+                    source.write_bytes(b"\x80" + b"x" * 131072)
+                    app.command("openFile", path=str(source))
+                    self.assertFalse(app.command("getLargeFileState")["largeFile"]["active"])
+                    app.command("newDocument")
+                    self.assertFalse(app.command("getWordWrap")["enabled"])
+                    app.command("openFile", path=str(note))
+                    app.command("setSelection", start=0, end=3)
+                    app.command("insertText", text="note")
+                    for enabled in (True, False):
+                        app.command("setWordWrap", enabled=enabled)
+                    with source.open("wb") as invalid:
+                        block = b"x" * (1024 * 1024)
+                        for _ in range(48):
+                            invalid.write(block)
+                        invalid.write(b"\x00")
+                    self.assertFalse(app.try_command("openFile", path=str(source))["ok"])
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 4, "end": 4})
+                    self.assertTrue(app.command("isModified")["modified"])
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], "one\r\ntwo\r\n")
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("setWordWrap", enabled=True)
+                    app.command("redo")
+                    self.assertEqual(app.command("getText")["text"], "note\r\ntwo\r\n")
+                    self.assertTrue(app.command("isModified")["modified"])
 
-    @unittest.skipUnless(automation_platform() in ("windows", "linux"), "Windows and Linux mapped editors")
+    @unittest.skipUnless(automation_platform() in ("windows", "linux", "macos"), "Mapped editors")
     def test_wrapped_four_huge_coordinate_lines_scroll_and_edit_in_place(self):
-        mib = 1024 * 1024
-        sizes = (67, 46, 28, 9)
-        coordinates = b"-5.013492 51.153201, -4.923344 51.23456, -3.222234 51.11243, " * 16384
-        marker = b"deep-marker"
-        deep = 34 * mib
-        second = sizes[0] * mib
-        length = sum(sizes) * mib
         windows = automation_platform() == "windows"
-
+        mac = automation_platform() == "macos"
         with tempfile.TemporaryDirectory(dir=automation_temp_root()) as temp_root:
             path = Path(temp_root) / "coordinates.txt"
-            with path.open("wb") as output:
-                for i, size in enumerate(sizes):
-                    suffix = b"))\r\n" if i < 3 else b"))"
-                    remaining = size * mib - len(suffix)
-                    while remaining:
-                        remaining -= output.write(coordinates[:remaining])
-                    output.write(suffix)
-                output.seek(deep)
-                output.write(marker)
+            marker, deep, second, length = write_coordinate_file(path)
 
             with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=60.0) as app:
                 self.assertTrue(app.command("getWordWrap")["enabled"])
@@ -1990,6 +2029,12 @@ class LargeFileModeTests(unittest.TestCase):
                 thumb = scroll(5, maximum // 3)[0]
                 self.assertLess(abs(thumb - length // 3), 65536)
                 self.assertEqual(state()["topLine"], 0)
+                if mac:
+                    self.assertLess(state()["layoutDecodedUnits"], 65536)
+                    self.assertLess(state()["layoutMeasuredUnits"], 65536)
+                    app.command("setFont", font="Helvetica 17")
+                    self.assertLessEqual(viewport()[0], thumb)
+                    self.assertGreater(viewport()[1], thumb)
                 # Toggling wrap while reading away from the caret must not
                 # send the viewport back to the caret or the start of the line.
                 for enabled in (False, True):
@@ -2012,10 +2057,48 @@ class LargeFileModeTests(unittest.TestCase):
                 app.command("setSelection", start=deep, end=deep + len(marker))
                 app.command("insertText", text="changed")
                 self.assertEqual(app.command(read, start=deep, length=7)["text"], "changed")
+                if mac:
+                    scroll(5, maximum // 3)
+                    for enabled in (False, True):
+                        app.command("setWordWrap", enabled=enabled)
+                        self.assertTrue(state()["modified"])
+                        self.assertEqual(state()["caret"], deep + 7)
+                        self.assertLess(abs(viewport()[0] - thumb), 65536)
                 app.command("undo")
                 self.assertEqual(app.command(read, start=deep, length=len(marker))["text"], marker.decode())
                 self.assertEqual(state()["characterCount"], length)
                 self.assertFalse(state()["modified"])
+                if mac:
+                    result = app.command("find", text=marker.decode(), matchCase=True)
+                    self.assertEqual(result["selection"], {"start": deep, "end": deep + len(marker)})
+                    app.command("setSelection", start=deep + len(marker), end=deep)
+                    scroll(5, maximum // 3)
+                    for enabled in (False, True):
+                        app.command("setWordWrap", enabled=enabled)
+                        self.assertEqual(state()["caret"], deep)
+                        self.assertEqual(state()["selectionEnd"], deep + len(marker))
+                    replacement = "🚀\tupdated"
+                    self.assertTrue(app.command("replace", text=marker.decode(),
+                        replacement=replacement, matchCase=True)["replaced"])
+                    copy = path.with_name("Cópia 📍.txt")
+                    app.command("saveAs", path=str(copy))
+                    app.command("openFile", path=str(copy))
+                    self.assertEqual(state()["lineCount"], 4)
+                    self.assertEqual(app.command(read, start=deep, length=utf16_units(replacement))["text"], replacement)
+                    with path.open("rb") as original, copy.open("rb") as saved:
+                        self.assertEqual(path.stat().st_size, length)
+
+                        def compare_until(end):
+                            while original.tell() < end:
+                                offset = original.tell()
+                                block = original.read(min(end - offset, 1024 * 1024))
+                                self.assertTrue(block and block == saved.read(len(block)), f"Mismatch at block {offset}")
+
+                        compare_until(deep)
+                        self.assertEqual(original.read(len(marker)), marker)
+                        self.assertEqual(saved.read(len(replacement.encode())), replacement.encode())
+                        compare_until(length)
+                        self.assertEqual(saved.read(1), b"")
 
     @unittest.skipUnless(automation_platform() == "windows", "wrapped continuation scrolling is Windows-only")
     def test_wrapped_page_down_reaches_final_logical_row_and_survives_layout_changes(self):

@@ -570,11 +570,20 @@ std::string BuildLargeFileObject(const MacAutomationLargeFileState& state)
            << ",\"indexedBytes\":" << state.indexedBytes
            << ",\"characterCount\":" << state.characterCount
            << ",\"totalLines\":" << state.lineCount
+           << ",\"lineCount\":" << state.lineCount
            << ",\"maximumLineColumns\":" << state.maximumLineColumns
            << ",\"caret\":" << state.caret
            << ",\"selectionStart\":" << state.selectionStart
            << ",\"selectionEnd\":" << state.selectionEnd
            << ",\"topLine\":" << state.topLine
+           << ",\"wordWrap\":" << (state.wordWrap ? "true" : "false")
+           << ",\"viewportLastSegmentStart\":" << state.viewportStart
+           << ",\"viewportEnd\":" << state.viewportEnd
+           << ",\"layoutDecodedUnits\":" << state.decodedUnits
+           << ",\"layoutMeasuredUnits\":" << state.measuredUnits
+           << ",\"verticalScrollRangeMaximum\":" << state.verticalRangeMaximum
+           << ",\"verticalScrollPage\":" << state.verticalPage
+           << ",\"verticalScrollPosition\":" << state.verticalPosition
            << ",\"pieceCount\":" << state.pieceCount
            << ",\"insertedBufferBytes\":" << state.insertedBufferBytes
            << ",\"firstUsableMilliseconds\":" << state.firstUsableMilliseconds
@@ -650,7 +659,14 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
         response.AddRaw("capabilities", BuildCapabilitiesObject(host));
         return response.Finish();
     }
-    if (name == L"getLargeFileState") {
+    if (name == L"getLargeFileState" || name == L"sendLargeFileVerticalScroll") {
+        if (name == L"sendLargeFileVerticalScroll") {
+            const auto command = GetNumber(request, "scrollCommand").value_or(-1);
+            const auto track = GetNumber(request, "trackPosition").value_or(0);
+            if (!host.GetLargeFileState().active || command < 0 || command > 7 || track < 0)
+                return BuildErrorResponse(id, L"Invalid large-file scroll request.");
+            host.ScrollVertical(static_cast<int>(command), track);
+        }
         ResponseWriter response(id, true);
         response.AddRaw("largeFile", BuildLargeFileObject(host.GetLargeFileState()));
         return response.Finish();
@@ -771,6 +787,12 @@ std::string HandleCommand(MacAutomationHost& host, std::wstring& testClipboard, 
     }
     if (name == L"undo") {
         host.Undo();
+        return ResponseWriter(id, true).Finish();
+    }
+    if (name == L"redo") {
+        if (host.GetLargeFileState().active)
+            return BuildErrorResponse(id, L"Redo is available in ordinary notes.");
+        host.Redo();
         return ResponseWriter(id, true).Finish();
     }
     if (name == L"copy" || name == L"cut") {

@@ -2,7 +2,7 @@
 
 See the [project README](../README.md) for features, build commands and tests, and the [Linux setup guide](LINUX_BUILD_ENVIRONMENT.md) for Ubuntu and WSL dependencies.
 
-The [Mac handover](MACOS_LARGE_FILE_TEST_HANDOFF.md) covers the remaining AppKit changes, the 150 MiB coordinate-file test and universal build checks.
+The [1.3.2 Mac handover](MACOS_LARGE_FILE_TEST_HANDOFF.md) records the original AppKit work list, the 150 MiB coordinate-file test and universal build checks. See the [macOS notes](../README.md#macos-appkit-target) for current behaviour.
 
 ## Historical measurements
 

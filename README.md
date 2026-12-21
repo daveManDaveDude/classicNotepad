@@ -5,7 +5,7 @@
 
 Classic Notepad opens one local text file in one window. It keeps the classic menu bar, native file dialogs, Find, Replace and Go To. It adds dark mode, British English spell checking and support for very large text files. There are no tabs, cloud features or telemetry.
 
-**Word Wrap starts on in Windows and Linux.** Use `Format > Word Wrap` to switch it off for the current session. On Windows, press `Alt+O` and then `W`. Wrapping changes how text is displayed. It never inserts line breaks in the file.
+**Word Wrap starts on across all three platforms.** Use `Format > Word Wrap` to switch it off for the current session. On Windows, press `Alt+O` and then `W`. Wrapping changes how text is displayed. It never inserts line breaks in the file.
 
 Current version [`1.3.2`](VERSION). The project uses C++17, CMake and native desktop controls.
 
@@ -25,13 +25,13 @@ Current version [`1.3.2`](VERSION). The project uses C++17, CMake and native des
 
 ## Large files and very long lines
 
-Windows and Linux automatically use the large-file editor for files of **48 MiB or more**. A smaller Unicode file also uses it if any line reaches **131,072 native text units** (UTF-16 units on Windows, wide characters on Linux). This covers data such as a map polygon or a minified JSON file with millions of characters on one line.
+Classic Notepad automatically uses the large-file editor for files of **48 MiB or more**. A smaller Unicode file also uses it if any line reaches **131,072 native text units** (UTF-16 units on Windows, wide characters on Linux and macOS). This covers data such as a map polygon or a minified JSON file with millions of characters on one line.
 
 - The wheel, arrows and page keys move through wrapped rows. The scrollbar can travel within a single long line, and the last page includes the end of the text. A distant scrollbar jump estimates where to begin wrapping, then measures the nearby text with the current font.
-- The editor maps the original file, indexes it in bounded pieces and stores edits separately. It lays out just the text around the visible area. Find scans from your current position in the chosen direction.
+- The editor maps the file or a private snapshot, indexes it in bounded pieces and stores edits separately. It lays out just the text around the visible area. Find scans from your current position in the chosen direction.
 - Large files support ASCII, UTF-8 with or without a BOM and UTF-16 LE with a BOM. Legacy ANSI files use the ordinary editor only, below the file size threshold.
 - Clipboard operations are limited to 16 Mi UTF-16 units in this view. The default Undo budget is 64 MiB. Printing is unavailable for documents opened in this view, including smaller files with very long lines.
-- Windows validates the file before replacing the current document. Linux can show the first indexed text while the rest is checked. Editing and saving wait for a complete index. When the current note has unsaved changes, Linux also validates the new file before switching.
+- Windows and macOS validate the file before replacing the current document. Linux can show the first indexed text while the rest is checked. Editing and saving wait for a complete index. When the current note has unsaved changes, Linux also validates the new file before switching.
 
 The regression suite creates a 150 MiB, four-line coordinate file and checks scrolling, selection, editing and Undo deep inside the first line. The file is generated locally during the test.
 
@@ -41,17 +41,17 @@ See [Linux build and test instructions](docs/LINUX_BUILD_ENVIRONMENT.md) for Ubu
 
 ## macOS AppKit Target
 
-See the [Mac handover](docs/MACOS_LARGE_FILE_TEST_HANDOFF.md) for the remaining Word Wrap and long-line work, the four-line test case and verification steps.
-
 The macOS target builds as `ClassicNotepadMac.app`. It opens one plain-text AppKit window and quits when the window closes. It supports command-line file open, missing-file creation prompts, unsaved-change prompts, Find/Find Next/Replace, Go To, word wrap, fonts, a status bar, and AppKit appearance overrides.
 
 The File menu contains New, Open, Save, Save As, Page Setup, and Print. Quit lives in the standard application menu as `Quit Classic Notepad`.
 
-Files below 48 MiB open in `NSTextView`. At 48 MiB and above, the AppKit editor uses the shared large-document piece tree. It maps a private snapshot so later changes to the source file cannot disrupt editing. The snapshot uses a filesystem clone when available. A full copy needs temporary disk space equal to the source size.
+Your Word Wrap choice carries across New and Open, including switches between editors. Toggling wrap preserves your reading position, selection and Undo history. Press `⌘Z` to undo in either editor and `⇧⌘Z` to redo in ordinary notes.
+
+Ordinary notes use `NSTextView`. Files that meet either [size or line-length threshold](#large-files-and-very-long-lines) use the shared large-document piece tree. The Mac editor maps a private snapshot so later changes to the source file cannot disrupt editing. The snapshot uses a filesystem clone when available. A full copy needs temporary disk space equal to the source size.
 
 The editor validates the entire large file before switching documents. It accepts ASCII, UTF-8 with or without a BOM, and UTF-16 LE with a BOM. Invalid input or an embedded NUL leaves the previous document open. Large-file saves stream the original encoding and use the dominant line ending for mixed input. Long operations pause editing and show a progress panel. You can cancel Open, Find, Replace All, or a save before it commits.
 
-The large editor lays out wrapped rows on demand and checks spelling in the visible text. Clipboard operations are limited to 16 Mi UTF-16 code units. If copying fails, Cut leaves the selection intact. Page Setup and Print are unavailable for large documents.
+The large editor uses Core Text to measure nearby rows for drawing, mouse selection and spelling. You can drag the scrollbar within a long line, then change the font or window width without jumping back to an offscreen caret. Clipboard operations are limited to 16 Mi UTF-16 code units. If copying fails, Cut leaves the selection intact. Opening an ordinary note restores Page Setup and Print.
 
 Required macOS tools:
 
@@ -80,6 +80,8 @@ python3 tests/automation/run_automation_tests.py --binary build-macos/ClassicNot
 ```
 
 Run the tests from a logged-in macOS desktop session. `MacEditorTests` exercises AppKit input, scrolling, and file handling. Automation uses the AppKit editor with a private test clipboard. Windows are hidden by default except in tests that request a visible window. Pass `--visible` to watch the suite. Use `getLargeFileRange` to read bounded ranges of a large document.
+
+The [150 MiB regression test](tests/automation/test_large_file_mode.py) scrolls within a 67 MiB line, crosses into the second line, reaches the end of the fourth and compares a saved Unicode edit with the source. See the [manual checks](docs/MACOS_LARGE_FILE_TEST_HANDOFF.md#reproduce-the-original-scrolling-bug) to repeat the test in a visible window.
 
 The default macOS script build sets `CMAKE_OSX_ARCHITECTURES=arm64`. Universal builds can be requested explicitly:
 

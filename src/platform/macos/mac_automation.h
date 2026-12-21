@@ -60,6 +60,14 @@ struct MacAutomationLargeFileState {
     std::uint64_t selectionStart = 0;
     std::uint64_t selectionEnd = 0;
     std::uint64_t topLine = 0;
+    bool wordWrap = false;
+    std::uint64_t viewportStart = 0;
+    std::uint64_t viewportEnd = 0;
+    std::uint64_t decodedUnits = 0;
+    std::uint64_t measuredUnits = 0;
+    int verticalRangeMaximum = 0;
+    std::uint32_t verticalPage = 0;
+    int verticalPosition = 0;
     std::uint64_t pieceCount = 0;
     std::uint64_t insertedBufferBytes = 0;
     std::uint64_t firstUsableMilliseconds = 0;
@@ -87,6 +95,8 @@ public:
     virtual bool SetSelection(std::size_t start, std::size_t end) = 0;
     virtual void SelectAll() = 0;
     virtual void Undo() = 0;
+    virtual void Redo() = 0;
+    virtual void ScrollVertical(int command, std::uint64_t track) = 0;
     virtual void DeleteSelection() = 0;
     virtual void Delete(bool backward) = 0;
     virtual bool SelectedText(std::wstring& result, std::wstring& error) const = 0;

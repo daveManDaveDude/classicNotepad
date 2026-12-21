@@ -288,6 +288,8 @@ endif()
 if(APPLE)
     enable_language(OBJCXX)
     find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
+    find_library(CORETEXT_FRAMEWORK CoreText REQUIRED)
+    find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
     set(CLASSIC_NOTEPAD_MAC_ICON "${CMAKE_CURRENT_BINARY_DIR}/generated/${CLASSIC_NOTEPAD_MAC_ICON_NAME}")
@@ -343,6 +345,8 @@ if(APPLE)
         ClassicNotepadCore
         ClassicNotepadMacSpelling
         ${APPKIT_FRAMEWORK}
+        ${CORETEXT_FRAMEWORK}
+        ${COREGRAPHICS_FRAMEWORK}
     )
 
     set_source_files_properties("${CLASSIC_NOTEPAD_MAC_ICON}" PROPERTIES
@@ -374,7 +378,8 @@ if(APPLE)
         tests/macos_editor_tests.mm
         src/platform/macos/mac_large_file_view.mm
     )
-    target_link_libraries(MacEditorTests PRIVATE ClassicNotepadCore ${APPKIT_FRAMEWORK})
+    target_link_libraries(MacEditorTests PRIVATE ClassicNotepadCore ${APPKIT_FRAMEWORK}
+        ${CORETEXT_FRAMEWORK} ${COREGRAPHICS_FRAMEWORK})
     add_test(NAME MacEditorTests COMMAND $<TARGET_FILE:MacEditorTests>)
 endif()
 

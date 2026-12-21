@@ -1,6 +1,7 @@
 #include "mac_large_file_view.h"
 
 #include "editor_text_semantics.h"
+#include "large_file_wrap.h"
 #include "mac_file_io.h"
 #include "mac_text.h"
 #include "spell_text_utils.h"
@@ -9,8 +10,8 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
-#include <map>
-#include <vector>
+
+#import <CoreText/CoreText.h>
 
 using namespace classic_notepad;
 using namespace classic_notepad::macos;
@@ -86,23 +87,31 @@ bool RunOperation(NSString* title, Action work, std::wstring& error)
     }
 }
 
+// One bounded slice. Core Text supplies the exact same glyph positions for
+// rendering, selection, the caret, spelling annotations and hit testing.
 struct Row {
-    Offset line = 0;
-    Offset start = 0;
-    Offset end = 0;
-    Offset firstColumn = 0;
-    Offset originColumn = 0;
+    Offset start = 0, end = 0;
+    CGFloat x = kLeft;
+    bool continues = false;
     std::wstring text;
-    std::vector<Offset> columns;
+    CTLineRef glyphs = nullptr;
 
-    Offset positionAt(Offset column) const
+    Row() = default;
+    Row(const Row&) = delete;
+    Row& operator=(const Row&) = delete;
+    ~Row() { if (glyphs) CFRelease(glyphs); }
+
+    CGFloat offsetAt(Offset unit) const
     {
-        for (std::size_t i = 0; i < text.size();) {
-            const auto next = NextScalarBoundary(text, i);
-            if (column < (columns[i] + columns[next] + 1) / 2) return start + i;
-            i = next;
-        }
-        return end;
+        return x + CTLineGetOffsetForStringIndex(glyphs, unit, nullptr);
+    }
+    Offset positionAt(CGFloat point) const
+    {
+        if (point <= x || text.empty()) return start;
+        auto i = CTLineGetStringIndexForPosition(glyphs, CGPointMake(point - x, 0));
+        if (i == kCFNotFound || i >= static_cast<CFIndex>(text.size())) return end;
+        if (i > 0 && IsLowSurrogateUnit(text[i])) --i;
+        return start + i;
     }
 };
 
@@ -129,11 +138,12 @@ void ReportError(const std::wstring& error, NSWindow* window)
 @implementation MacLargeFileView {
     MappedFile _file;
     Offset _startedMs, _firstUsableMs, _firstPaintMs, _fullIndexMs;
-    Offset _anchor, _caret, _preferredColumn;
-    BOOL _dragging, _wordWrap, _refreshing;
-    Offset _wrapColumns;
-    // Extra rows for measured logical lines. No strings or glyphs are kept.
-    std::map<Offset, Offset> _continuations;
+    Offset _anchor, _caret, _topPosition;
+    BOOL _dragging, _wordWrap, _refreshing, _trailingCaret;
+    LargeFileWrap _wrapped;
+    NSRect _lastViewport;
+    CGFloat _wheelRemainder, _preferredX;
+    NSDictionary* _attributes;
     NSFont* _font;
     CGFloat _lineHeight, _characterWidth;
     SpellingContextTarget _context;
@@ -191,9 +201,26 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (void)clipBoundsChanged:(NSNotification*)notification
 {
     if (_refreshing || !_file.document) return;
-    ++_layoutVersion;
-    [self refreshFrame];
-    [self setNeedsDisplayInRect:self.visibleRect];
+    const NSRect bounds = self.enclosingScrollView.contentView.bounds;
+    if (!NSEqualSizes(bounds.size, _lastViewport.size)) {
+        const BOOL keepCaret = [self caretInViewport];
+        [self reflowKeepingCaret:keepCaret];
+    } else if (!NSEqualPoints(bounds.origin, _lastViewport.origin)) {
+        if (_wordWrap) {
+            // AppKit supplies a continuous thumb position. Resolve it once to
+            // a text offset, then resume scrolling by actual measured rows.
+            const CGFloat extent = self.frame.size.height - bounds.size.height;
+            if (extent > 0) {
+                const auto fraction = std::clamp(bounds.origin.y / extent, 0.0, 1.0);
+                [self scrollVertical:5 track:llround(fraction * _wrapped.ScrollMapping().MaximumPosition())];
+            }
+        } else {
+            _lastViewport = bounds;
+            _topPosition = [self unwrappedTopPosition];
+            ++_layoutVersion;
+            [self setNeedsDisplayInRect:self.visibleRect];
+        }
+    }
 }
 
 - (BOOL)openPath:(const std::wstring&)path error:(std::wstring&)error
@@ -205,8 +232,9 @@ void ReportError(const std::wstring& error, NSWindow* window)
     }, error)) return NO;
     _file = std::move(candidate);
     _fullIndexMs = NowMilliseconds() - _startedMs;
-    _firstUsableMs = _firstPaintMs = _anchor = _caret = _preferredColumn = 0;
-    _continuations.clear();
+    _firstUsableMs = _firstPaintMs = _anchor = _caret = _topPosition = 0;
+    _preferredX = -1;
+    _wrapped.Reset();
     [self refreshFrame];
     return YES;
 }
@@ -214,104 +242,219 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (void)closeDocument
 {
     _file = {};
-    _continuations.clear();
+    _wrapped.Reset();
 }
 
 - (void)dealloc
 {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_font release];
+    [_attributes release];
     [super dealloc];
 }
 
-- (Offset)rowForLine:(Offset)line
+- (int)pageRows
 {
-    Offset row = line;
-    for (const auto& entry : _continuations) {
-        if (entry.first >= line) break;
-        row += entry.second;
-    }
-    return row;
+    return std::clamp<int>((self.enclosingScrollView.contentSize.height - 2 * kTop) / _lineHeight, 1, 4096);
 }
 
-- (Offset)lineForRow:(Offset)row
+- (CGFloat)rowOrigin
 {
-    for (const auto& entry : _continuations) {
-        if (entry.first >= row) break;
-        row -= std::min(row - entry.first, entry.second);
-    }
-    return std::min(row, [self lineCount] - 1);
+    return _wordWrap ? NSMinY(self.visibleRect) : [self topVisibleLine] * _lineHeight;
 }
 
-- (void)measureLine:(Offset)line
+- (int)caretRow
 {
-    if (!_wordWrap || !_wrapColumns || _continuations.count(line)) return;
-    Offset start, end, next, position, width;
+    if (_trailingCaret) {
+        for (std::size_t i = 0; i < _wrapped.Size(); ++i)
+            if (_wrapped[i].continues && _wrapped[i].End() == _caret) return static_cast<int>(i);
+    }
+    return _wrapped.Find(_caret);
+}
+
+- (BOOL)unwrappedPositionVisible:(Offset)position coordinate:(const LargeDocumentLineColumn&)c
+{
+    // Visual columns scale the horizontal scrollbar for distant seeks. Near
+    // the viewport use the actual glyphs, including tabs and proportional text.
+    const CGFloat y = kTop + c.line * _lineHeight;
+    if (y < NSMinY(_lastViewport) || y + _lineHeight > NSMaxY(_lastViewport)) return NO;
+    const auto top = [self topVisibleLine];
+    Row row;
+    if (c.line < top || ![self readRow:c.line - top into:row] ||
+        position < row.start || position > row.end) return NO;
+    const CGFloat x = row.offsetAt(position - row.start);
+    return x >= NSMinX(_lastViewport) && x + 2 <= NSMaxX(_lastViewport);
+}
+
+- (BOOL)caretInViewport
+{
+    if (!_file.document) return NO;
+    if (_wordWrap) {
+        const auto row = [self caretRow];
+        return row >= 0 && row < [self pageRows];
+    }
+    LargeDocumentLineColumn c;
     std::wstring error;
-    if (!_file.document->LineRange(line, start, end, next, error) || start == end ||
-        !_file.document->SeekVisualColumn(start, end, UINT64_MAX, position, width, error)) return;
-    if (width > _wrapColumns) _continuations[line] = (width - 1) / _wrapColumns;
+    return _file.document->PositionToLineColumn(_caret, c, error) &&
+        [self unwrappedPositionVisible:_caret coordinate:c];
+}
+
+- (Offset)unwrappedTopPosition
+{
+    const auto left = ColumnAtX(_lastViewport.origin.x, _characterWidth);
+    Offset start, end, next, position, column;
+    std::wstring error;
+    if (!_file.document->LineRange([self topVisibleLine], start, end, next, error) ||
+        !_file.document->SeekVisualColumn(start, end, left, position, column, error)) return 0;
+    return position;
+}
+
+- (std::size_t)fitText:(std::wstring_view)text width:(CGFloat)width
+{
+    @autoreleasepool {
+        NSAttributedString* string = [[NSAttributedString alloc] initWithString:StringFromUnits(text)
+            attributes:_attributes];
+        CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((CFAttributedStringRef)string);
+        const auto fit = CTTypesetterSuggestClusterBreak(typesetter, 0, width);
+        CFRelease(typesetter);
+        [string release];
+        return fit;
+    }
+}
+
+// The clip view provides native scrollbars. Its height in wrapped mode is
+// only a scale for the thumb. The first visible UTF-16 offset and measured
+// soft rows, not the clip's Y coordinate, are the source of every row.
+- (void)layoutAt:(Offset)anchor move:(int)move
+{
+    NSScrollView* scroll = self.enclosingScrollView;
+    if (!scroll || !_file.document || _refreshing) return;
+    const NSSize size = scroll.contentSize;
+    const int width = std::max<int>(1, size.width - 2 * kLeft);
+    const int page = [self pageRows];
+    NSSize frame = size;
+    NSPoint origin = scroll.contentView.bounds.origin;
+    if (_wordWrap) {
+        const int columns = std::max<int>(1, width / _characterWidth);
+        std::wstring error;
+        if (!_wrapped.Layout(*_file.document, anchor, move, width, columns, page,
+            [&](std::wstring_view text) { return [self fitText:text width:width]; }, error)) return;
+        _topPosition = _wrapped[0].start;
+        const auto mapping = _wrapped.ScrollMapping();
+        const CGFloat extent = mapping.MaximumTop() ? std::clamp<CGFloat>(
+            std::ceil(size.height * mapping.MaximumTop() / mapping.VisibleRows()), 1, 16000000) : 0;
+        frame.height += extent;
+        origin.x = 0;
+        origin.y = extent ? std::round(extent * _wrapped.ScrollOffset() / mapping.MaximumTop()) : 0;
+    } else {
+        frame.width = std::max(size.width, 2 * kLeft + [self maximumLineColumns] * _characterWidth);
+        frame.height = std::max(size.height, 2 * kTop + [self lineCount] * _lineHeight);
+    }
+
+    _refreshing = YES;
+    if (!NSEqualSizes(self.frame.size, frame)) [self setFrameSize:frame];
+    [scroll.contentView scrollToPoint:origin];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    _lastViewport = scroll.contentView.bounds;
+    _refreshing = NO;
+    ++_layoutVersion;
+    [self setNeedsDisplayInRect:self.visibleRect];
 }
 
 - (void)refreshFrame
 {
-    if (!_file.document || _refreshing || !self.enclosingScrollView) return;
-    _refreshing = YES;
-    const NSSize size = self.enclosingScrollView.contentSize;
-    const Offset columns = std::max<CGFloat>(1, floor((size.width - 2 * kLeft) / _characterWidth));
-    if (_wrapColumns != columns) {
-        _wrapColumns = columns;
-        _continuations.clear();
-    }
-    if (_wordWrap && [self maximumLineColumns] > columns) {
-        const Offset first = [self topVisibleLine];
-        const Offset last = std::min([self lineCount], first + static_cast<Offset>(ceil(size.height / _lineHeight)) + 2);
-        for (Offset line = first; line < last; ++line) [self measureLine:line];
-    }
-    const CGFloat width = _wordWrap ? size.width :
-        std::max(size.width, 2 * kLeft + [self maximumLineColumns] * _characterWidth);
-    const CGFloat height = std::max(size.height, 2 * kTop + [self rowForLine:[self lineCount]] * _lineHeight);
-    if (width != self.frame.size.width || height != self.frame.size.height) {
-        [self setFrameSize:NSMakeSize(width, height)];
-    }
-    _refreshing = NO;
+    [self layoutAt:_topPosition move:0];
 }
 
-// Drawing, spelling, hit testing and selection share one bounded slice of a
-// line. Its column offsets are absolute, even far beyond the first 64 KiB.
+- (void)scrollRows:(int)rows
+{
+    if (_wordWrap) {
+        [self layoutAt:_topPosition move:rows];
+    } else {
+        const auto line = std::max<NSInteger>(0, static_cast<NSInteger>([self topVisibleLine]) + rows);
+        [self scrollPoint:NSMakePoint(self.visibleRect.origin.x, line * _lineHeight)];
+    }
+}
+
+- (LargeFileScrollMapping)verticalMapping
+{
+    return _wordWrap ? _wrapped.ScrollMapping() : LargeFileScrollMapping::Create([self lineCount], [self pageRows]);
+}
+
+- (int)verticalPosition
+{
+    return [self verticalMapping].TopToPosition(_wordWrap ? _wrapped.ScrollOffset() : [self topVisibleLine]);
+}
+
+- (void)scrollVertical:(int)command track:(Offset)track
+{
+    if (command < 4) {
+        const int distance = command < 2 ? 1 : [self pageRows];
+        [self scrollRows:command % 2 ? distance : -distance];
+        return;
+    }
+    const auto mapping = [self verticalMapping];
+    const auto position = command == 6 ? 0 : command == 7 ? mapping.MaximumTop() : mapping.PositionToTop(track);
+    if (_wordWrap) [self layoutAt:position move:0];
+    else [self scrollPoint:NSMakePoint(self.visibleRect.origin.x, position * _lineHeight)];
+}
+
+- (void)scrollWheel:(NSEvent*)event
+{
+    if (!_wordWrap) { [super scrollWheel:event]; return; }
+    if (event.phase == NSEventPhaseBegan) _wheelRemainder = 0;
+    _wheelRemainder -= event.scrollingDeltaY / (event.hasPreciseScrollingDeltas ? _lineHeight : 1);
+    const int rows = static_cast<int>(std::trunc(_wheelRemainder));
+    _wheelRemainder -= rows;
+    if (rows) [self scrollRows:std::clamp(rows, -4096, 4096)];
+}
+
+- (Offset)viewportStart { return _topPosition; }
+
+- (Offset)viewportEnd
+{
+    if (!_file.document) return 0;
+    if (!_wordWrap) {
+        Row row;
+        const auto last = std::min<Offset>([self pageRows], [self lineCount] - [self topVisibleLine]);
+        return last && [self readRow:last - 1 into:row] ? row.end : _topPosition;
+    }
+    const auto count = std::min<std::size_t>(_wrapped.Size(), [self pageRows]);
+    return count ? _wrapped[count - 1].End() : _topPosition;
+}
+
+- (Offset)layoutDecodedUnits { return _wrapped.DecodedUnits(); }
+- (Offset)layoutMeasuredUnits { return _wrapped.MeasuredUnits(); }
+
+// Relative row indices refer to the current viewport in both modes.
 - (BOOL)readRow:(Offset)index into:(Row&)row
 {
     if (!_file.document) return NO;
-    row.line = [self lineForRow:index];
-    const Offset continuation = index - [self rowForLine:row.line];
-    if (continuation && (!_wordWrap || !_continuations.count(row.line) || continuation > _continuations.at(row.line))) return NO;
-    Offset start, end, next;
-    std::wstring error;
-    if (!_file.document->LineRange(row.line, start, end, next, error)) return NO;
-    const NSRect visible = self.visibleRect;
-    row.originColumn = _wordWrap ? continuation * _wrapColumns : 0;
-    const Offset left = _wordWrap ? row.originColumn : ColumnAtX(NSMinX(visible), _characterWidth);
-    const Offset right = _wordWrap ? left + _wrapColumns : ColumnAtX(NSMaxX(visible), _characterWidth) + 2;
-    row.start = start;
-    if (left && !_file.document->SeekVisualColumn(start, end, left, row.start, row.firstColumn, error)) return NO;
-    const Offset count = std::min<Offset>({end - row.start, right - row.firstColumn + 1, 65536});
-    if (!_file.document->ReadRange(row.start, count, row.text, error)) return NO;
-    if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) row.text.pop_back();
-    Offset column = row.firstColumn;
-    row.columns.push_back(column);
-    for (std::size_t i = 0; i < row.text.size(); ++i) {
-        if (column >= right) {
-            row.text.resize(i);
-            break;
-        }
-        column += row.text[i] == L'\t' ? 8 - column % 8 : 1;
-        row.columns.push_back(column);
-    }
-    if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) {
-        row.text.pop_back();
-        row.columns.pop_back();
+    if (_wordWrap) {
+        if (index >= _wrapped.Size()) return NO;
+        const auto& measured = _wrapped[index];
+        row.start = measured.start;
+        row.text = measured.text;
+        row.continues = measured.continues;
+    } else {
+        const auto line = [self topVisibleLine] + index;
+        if (line >= [self lineCount]) return NO;
+        Offset start, end, next, column;
+        std::wstring error;
+        const auto left = ColumnAtX(NSMinX(self.visibleRect), _characterWidth);
+        if (!_file.document->LineRange(line, start, end, next, error) ||
+            !_file.document->SeekVisualColumn(start, end, left, row.start, column, error)) return NO;
+        row.x += column * _characterWidth;
+        const auto count = std::min<Offset>({end - row.start, 16384,
+            static_cast<Offset>(std::ceil(self.visibleRect.size.width)) + 16});
+        if (!_file.document->ReadRange(row.start, count, row.text, error)) return NO;
+        if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) row.text.pop_back();
     }
     row.end = row.start + row.text.size();
+    NSAttributedString* string = [[NSAttributedString alloc] initWithString:StringFromUnits(row.text)
+        attributes:_attributes];
+    row.glyphs = CTLineCreateWithAttributedString((CFAttributedStringRef)string);
+    [string release];
     return YES;
 }
 
@@ -336,37 +479,31 @@ void ReportError(const std::wstring& error, NSWindow* window)
     [[NSColor textBackgroundColor] setFill];
     NSRectFill(dirtyRect);
     if (!_file.document) return;
-    const NSRect visible = self.visibleRect;
-    const Offset first = RowAtY(NSMinY(visible), _lineHeight);
-    const Offset last = std::min([self rowForLine:[self lineCount]], RowAtY(NSMaxY(visible), _lineHeight) + 1);
-    NSDictionary* attrs = @{NSFontAttributeName:_font, NSForegroundColorAttributeName:[NSColor textColor]};
+    const Offset last = _wordWrap ? _wrapped.Size() : [self pageRows] + 2;
     const auto selStart = [self selectionStart], selEnd = [self selectionEnd];
-    for (Offset index = first; index < last; ++index) {
+    const CGFloat origin = [self rowOrigin];
+    for (Offset index = 0; index < last; ++index) {
+        const CGFloat y = kTop + origin + index * _lineHeight;
+        if (y >= NSMaxY(dirtyRect) || y + _lineHeight <= NSMinY(dirtyRect)) continue;
         Row row;
         if (![self readRow:index into:row]) continue;
-        const CGFloat y = kTop + index * _lineHeight;
-        const auto x = [&](Offset offset) {
-            return kLeft + (static_cast<CGFloat>(row.columns[offset]) - row.originColumn) * _characterWidth;
-        };
+        const auto x = [&](Offset offset) { return row.offsetAt(offset); };
         if (selEnd > row.start && selStart < row.end) {
             const CGFloat left = x(std::max(selStart, row.start) - row.start);
             const CGFloat right = x(std::min(selEnd, row.end) - row.start);
             [[NSColor selectedTextBackgroundColor] setFill];
             NSRectFill(NSMakeRect(left, y, std::max<CGFloat>(2, right - left), _lineHeight));
         }
-        NSString* string = StringFromUnits(row.text);
-        for (std::size_t start = 0; start < row.text.size();) {
-            if (row.text[start] == L'\t') { ++start; continue; }
-            auto end = NextScalarBoundary(row.text, start);
-            if (_font.isFixedPitch && row.text[start] < 128) {
-                while (end < row.text.size() && row.text[end] < 128 && row.text[end] != L'\t') ++end;
-            }
-            [[string substringWithRange:NSMakeRange(start, end - start)]
-                drawAtPoint:NSMakePoint(x(start), y) withAttributes:attrs];
-            start = end;
-        }
+        CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+        CGContextSaveGState(context);
+        [[NSColor textColor] setFill];
+        CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
+        CGContextSetTextPosition(context, row.x, y + std::ceil(_font.ascender));
+        CTLineDraw(row.glyphs, context);
+        CGContextRestoreGState(context);
 
         if (self.spellingEnabled && !row.text.empty()) {
+            NSString* string = StringFromUnits(row.text);
             const auto window = [self spellingWindowForRow:row];
             NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
             NSUInteger offset = window.eligibleStart;
@@ -388,7 +525,8 @@ void ReportError(const std::wstring& error, NSWindow* window)
                 [wave stroke];
             }
         }
-        if (self.window.firstResponder == self && _caret >= row.start && _caret <= row.end && _anchor == _caret) {
+        if (self.window.firstResponder == self && _caret >= row.start && _caret <= row.end && _anchor == _caret &&
+            (!_wordWrap || [self caretRow] == static_cast<int>(index))) {
             [[NSColor textColor] setFill];
             NSRectFill(NSMakeRect(x(_caret - row.start), y, 1.5, _lineHeight));
         }
@@ -396,42 +534,57 @@ void ReportError(const std::wstring& error, NSWindow* window)
     if (!_firstPaintMs) _firstPaintMs = std::max<Offset>(1, NowMilliseconds() - _startedMs);
 }
 
-- (BOOL)hitPoint:(NSPoint)point position:(Offset&)position
+- (Offset)indexAtPoint:(NSPoint)point
 {
-    Row row;
-    const Offset index = std::min(RowAtY(point.y, _lineHeight), [self rowForLine:[self lineCount]] - 1);
-    if (![self readRow:index into:row]) return NO;
-    position = row.positionAt(row.originColumn + ColumnAtX(point.x, _characterWidth));
-    return YES;
+    const Offset count = _wordWrap ? _wrapped.Size() : [self lineCount] - [self topVisibleLine];
+    return count ? std::min(RowAtY(point.y - [self rowOrigin], _lineHeight), count - 1) : 0;
 }
 
 - (void)changed
 {
-    [self refreshFrame];
-    [self setNeedsDisplay:YES];
+    [self setNeedsDisplayInRect:self.visibleRect];
     [self.changeDelegate largeFileViewDidChange:self];
+}
+
+- (void)revealPosition:(Offset)position alignStart:(BOOL)align
+{
+    if (!_file.document || !self.enclosingScrollView) return;
+    if (_wordWrap) {
+        if (!_wrapped.Size()) [self refreshFrame];
+        const int row = position == _caret ? [self caretRow] : _wrapped.Find(position);
+        if (align || row < 0 || row >= [self pageRows]) {
+            [self layoutAt:position move:(!align && position > _topPosition) ? 1 - [self pageRows] : 0];
+        }
+        return;
+    }
+    LargeDocumentLineColumn c;
+    std::wstring error;
+    if (!_file.document->PositionToLineColumn(position, c, error)) return;
+    const CGFloat x = c.visualColumn * _characterWidth, y = c.line * _lineHeight;
+    if (align) {
+        [self scrollPoint:NSMakePoint(x, y)];
+        _topPosition = position;
+    } else if (![self unwrappedPositionVisible:position coordinate:c]) {
+        [self scrollRectToVisible:NSMakeRect(kLeft + x, kTop + y, 2, _lineHeight)];
+    }
+}
+
+- (void)reflowKeepingCaret:(BOOL)visible
+{
+    if (!_file.document || !self.enclosingScrollView) return;
+    _preferredX = -1;
+    _wheelRemainder = 0;
+    const auto anchor = _topPosition;
+    [self refreshFrame];
+    if (!_wordWrap) [self revealPosition:anchor alignStart:YES];
+    if (visible) [self revealPosition:_caret alignStart:NO];
 }
 
 - (void)revealCaret
 {
-    LargeDocumentLineColumn c;
-    std::wstring error;
-    if (!_file.document || !_file.document->PositionToLineColumn(_caret, c, error)) return;
-    [self refreshFrame];
-    Offset row = [self rowForLine:c.line];
-    _preferredColumn = c.visualColumn;
-    if (_wordWrap && _wrapColumns) {
-        [self measureLine:c.line];
-        auto entry = _continuations.find(c.line);
-        if (entry != _continuations.end()) {
-            const Offset extra = std::min(c.visualColumn / _wrapColumns, entry->second);
-            row += extra;
-            _preferredColumn -= extra * _wrapColumns;
-            [self refreshFrame];
-        }
-    }
-    [self scrollRectToVisible:NSMakeRect(kLeft + _preferredColumn * _characterWidth,
-        kTop + row * _lineHeight, 2, _lineHeight)];
+    _preferredX = -1;
+    _trailingCaret = NO;
+    [self revealPosition:_caret alignStart:NO];
 }
 
 - (void)moveTo:(Offset)position extend:(BOOL)extend
@@ -440,23 +593,42 @@ void ReportError(const std::wstring& error, NSWindow* window)
     if (![self setSelectionStart:extend ? _anchor : position end:position error:error]) NSBeep();
 }
 
+- (void)selectPosition:(Offset)position inRow:(const Row&)row extend:(BOOL)extend
+{
+    // The end of a soft row shares its offset with the next row's start.
+    // Keep the caret on the row the user actually clicked.
+    _caret = position;
+    if (!extend) _anchor = _caret;
+    _trailingCaret = row.continues && _caret == row.end;
+    _preferredX = -1;
+    [self revealPosition:_caret alignStart:NO];
+    [self changed];
+}
+
+- (BOOL)selectAtPoint:(NSPoint)point extend:(BOOL)extend
+{
+    Row row;
+    if (![self readRow:[self indexAtPoint:point] into:row]) return NO;
+    [self selectPosition:row.positionAt(point.x) inRow:row extend:extend];
+    return YES;
+}
+
 - (void)mouseDown:(NSEvent*)event
 {
     [self.window makeFirstResponder:self];
-    Offset position;
-    if ([self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position]) {
-        _dragging = YES;
-        [self moveTo:position extend:(event.modifierFlags & NSEventModifierFlagShift) != 0];
-    }
+    _dragging = [self selectAtPoint:[self convertPoint:event.locationInWindow fromView:nil]
+        extend:(event.modifierFlags & NSEventModifierFlagShift) != 0];
 }
 
 - (void)mouseDragged:(NSEvent*)event
 {
     if (!_dragging) return;
-    [self autoscroll:event];
-    Offset position;
-    if ([self hitPoint:[self convertPoint:event.locationInWindow fromView:nil] position:position])
-        [self moveTo:position extend:YES];
+    if (_wordWrap) {
+        const CGFloat y = [self convertPoint:event.locationInWindow fromView:nil].y;
+        if (y < NSMinY(self.visibleRect)) [self scrollRows:-1];
+        if (y >= NSMaxY(self.visibleRect)) [self scrollRows:1];
+    } else [self autoscroll:event];
+    [self selectAtPoint:[self convertPoint:event.locationInWindow fromView:nil] extend:YES];
 }
 
 - (void)mouseUp:(NSEvent*)event { _dragging = NO; }
@@ -504,46 +676,61 @@ void ReportError(const std::wstring& error, NSWindow* window)
 
 - (void)moveVertical:(NSInteger)delta extend:(BOOL)extend
 {
-    const Offset preferred = _preferredColumn;
-    LargeDocumentLineColumn c;
-    std::wstring error;
-    if (!_file.document->PositionToLineColumn(_caret, c, error)) return;
-    Offset line = c.line, column = c.visualColumn - std::min(c.visualColumn, preferred);
-    const Offset width = _wordWrap ? _wrapColumns : 0;
-    for (NSInteger i = 0; i < std::abs(delta); ++i) {
-        if (width) [self measureLine:line];
-        if (delta < 0) {
-            if (width && column >= width) column -= width;
-            else if (line) {
-                --line;
-                if (width) [self measureLine:line];
-                column = width && _continuations.count(line) ? width * _continuations.at(line) : 0;
-            } else break;
-        } else {
-            if (width && _continuations.count(line) && column / width < _continuations.at(line)) column += width;
-            else if (line + 1 < [self lineCount]) { ++line; column = 0; }
-            else break;
-        }
+    if (!_wordWrap) {
+        LargeDocumentLineColumn c;
+        Offset start, end, next, position, actual;
+        std::wstring error;
+        if (!_file.document->PositionToLineColumn(_caret, c, error)) return;
+        const CGFloat preferred = _preferredX < 0 ? c.visualColumn * _characterWidth : _preferredX;
+        const Offset line = std::clamp<NSInteger>(static_cast<NSInteger>(c.line) + delta, 0, [self lineCount] - 1);
+        if (!_file.document->LineRange(line, start, end, next, error) ||
+            !_file.document->SeekVisualColumn(start, end, llround(preferred / _characterWidth), position, actual, error)) return;
+        [self moveTo:position extend:extend];
+        _preferredX = preferred;
+        return;
     }
-    Offset start, end, next, position, actual;
-    if (!_file.document->LineRange(line, start, end, next, error) ||
-        !_file.document->SeekVisualColumn(start, end, column + preferred, position, actual, error)) return;
-    [self moveTo:position extend:extend];
-    _preferredColumn = preferred;
+    [self revealPosition:_caret alignStart:NO];
+    const int current = [self caretRow];
+    if (current < 0) return;
+    if (_preferredX < 0) {
+        Row row;
+        if (![self readRow:current into:row]) return;
+        _preferredX = row.offsetAt(_caret - row.start);
+    }
+    const int target = current + static_cast<int>(delta);
+    const int visible = std::clamp(target, 0, [self pageRows] - 1);
+    if (target != visible) [self scrollRows:target - visible];
+    if (!_wrapped.Size()) return;
+    Row row;
+    if (![self readRow:std::min<Offset>(visible, _wrapped.Size() - 1) into:row]) return;
+    _caret = row.positionAt(_preferredX);
+    _trailingCaret = row.continues && _caret == row.end;
+    if (!extend) _anchor = _caret;
+    [self changed];
 }
 
 - (void)moveEdge:(BOOL)end document:(BOOL)document extend:(BOOL)extend
 {
-    Offset wanted = end ? [self characterCount] : 0;
-    if (!document) {
+    if (document) {
+        [self moveTo:end ? [self characterCount] : 0 extend:extend];
+    } else if (_wordWrap) {
+        [self revealPosition:_caret alignStart:NO];
+        const int index = [self caretRow];
+        if (index < 0) return;
+        const auto& row = _wrapped[index];
+        _caret = end ? row.End() : row.start;
+        _trailingCaret = end && row.continues;
+        _preferredX = -1;
+        if (!extend) _anchor = _caret;
+        [self changed];
+    } else {
         LargeDocumentLineColumn c;
         Offset start, finish, next;
         std::wstring error;
         if (!_file.document->PositionToLineColumn(_caret, c, error) ||
             !_file.document->LineRange(c.line, start, finish, next, error)) return;
-        wanted = end ? finish : start;
+        [self moveTo:end ? finish : start extend:extend];
     }
-    [self moveTo:wanted extend:extend];
 }
 
 - (void)keyDown:(NSEvent*)event
@@ -554,7 +741,7 @@ void ReportError(const std::wstring& error, NSWindow* window)
     const BOOL option = (flags & NSEventModifierFlagOption) != 0;
     NSString* chars = event.charactersIgnoringModifiers;
     const unichar key = chars.length ? [chars characterAtIndex:0] : 0;
-    const NSInteger page = std::max<NSInteger>(1, self.visibleRect.size.height / _lineHeight);
+    const NSInteger page = [self pageRows];
     switch (key) {
     case NSLeftArrowFunctionKey:
     case NSRightArrowFunctionKey:
@@ -592,7 +779,8 @@ void ReportError(const std::wstring& error, NSWindow* window)
     Offset afterStart, afterEnd;
     if (!_file.document->Replace(start, end, units, _anchor, _caret, afterStart, afterEnd, error)) return NO;
     _anchor = _caret = afterEnd;
-    _continuations.clear();
+    _wrapped.Reset();
+    [self refreshFrame];
     [self revealCaret];
     [self changed];
     return YES;
@@ -664,7 +852,8 @@ void ReportError(const std::wstring& error, NSWindow* window)
 {
     std::wstring error;
     if (!_file.document->Undo(_anchor, _caret, error)) return;
-    _continuations.clear();
+    _wrapped.Reset();
+    [self refreshFrame];
     [self revealCaret];
     [self changed];
 }
@@ -672,12 +861,13 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (NSMenu*)menuForEvent:(NSEvent*)event
 {
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    Offset position;
-    if (![self hitPoint:point position:position]) return nil;
-    if (position < [self selectionStart] || position > [self selectionEnd]) [self moveTo:position extend:NO];
-    NSMenu* menu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
     Row row;
-    if (self.spellingEnabled && [self readRow:RowAtY(point.y, _lineHeight) into:row]) {
+    if (![self readRow:[self indexAtPoint:point] into:row]) return nil;
+    const auto position = row.positionAt(point.x);
+    if (position < [self selectionStart] || position > [self selectionEnd])
+        [self selectPosition:position inRow:row extend:NO];
+    NSMenu* menu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+    if (self.spellingEnabled) {
         auto window = [self spellingWindowForRow:row];
         if (ResolveSpellingContextTarget({window}, window.revision, position, true, _context)) {
             NSString* word = StringFromUnits(_context.text);
@@ -784,7 +974,8 @@ void ReportError(const std::wstring& error, NSWindow* window)
     }
     _file.document = std::move(candidate);
     _anchor = _caret = 0;
-    _continuations.clear();
+    _wrapped.Reset();
+    [self refreshFrame];
     [self revealCaret];
     [self changed];
     return count;
@@ -841,7 +1032,11 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (Offset)displayedCharacterCount { return _file.document ? _file.document->DisplayedCharacterCount() : 0; }
 - (Offset)lineCount { return _file.document ? _file.document->LineCount() : 1; }
 - (Offset)maximumLineColumns { return _file.document ? _file.document->MaximumLineColumns() : 0; }
-- (Offset)topVisibleLine { return [self lineForRow:RowAtY(self.visibleRect.origin.y, _lineHeight)]; }
+- (Offset)topVisibleLine
+{
+    if (_wordWrap) return _wrapped.Size() ? _wrapped[0].line : 0;
+    return std::min([self lineCount] - 1, RowAtY(self.visibleRect.origin.y + kTop, _lineHeight));
+}
 - (Offset)pieceCount { return _file.document ? _file.document->PieceCount() : 0; }
 - (Offset)insertedBufferBytes { return _file.document ? _file.document->InsertedBufferBytes() : 0; }
 - (Offset)firstUsableMilliseconds { return _firstUsableMs; }
@@ -866,12 +1061,20 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (void)setEditorFont:(NSFont*)font
 {
     if (!font || font == _font) return;
+    const BOOL visible = [self caretInViewport];
     [_font release];
     _font = [font retain];
     _lineHeight = ceil(font.ascender - font.descender + font.leading) + 2;
     _characterWidth = std::max<CGFloat>(1, [@"M" sizeWithAttributes:@{NSFontAttributeName:font}].width);
+    NSMutableParagraphStyle* style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    style.tabStops = @[];
+    style.defaultTabInterval = 8 * _characterWidth;
+    [_attributes release];
+    _attributes = [@{NSFontAttributeName:font, NSParagraphStyleAttributeName:style,
+        (NSString*)kCTForegroundColorFromContextAttributeName:@YES} retain];
     ++_layoutVersion;
-    [self revealCaret];
+    _wrapped.Reset();
+    [self reflowKeepingCaret:visible];
     [self changed];
 }
 
@@ -881,10 +1084,12 @@ void ReportError(const std::wstring& error, NSWindow* window)
 - (void)setWordWrapEnabled:(BOOL)enabled
 {
     if (_wordWrap == enabled) return;
+    const BOOL visible = [self caretInViewport];
     _wordWrap = enabled;
     ++_layoutVersion;
-    _continuations.clear();
-    [self revealCaret];
+    _trailingCaret = NO;
+    _wrapped.Reset();
+    [self reflowKeepingCaret:visible];
     [self changed];
 }
 

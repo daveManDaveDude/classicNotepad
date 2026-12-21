@@ -430,7 +430,7 @@ class FormatViewStatusTests(unittest.TestCase):
 
     def test_word_wrap_and_status_bar_toggles_preserve_text(self):
         with ClassicNotepadDriver(automation_binary(), automation_platform()) as app:
-            if automation_platform() in ("windows", "linux"):
+            if automation_platform() in ("windows", "linux", "macos"):
                 self.assertTrue(app.command("getWordWrap")["enabled"])
             app.command("setText", text="a long line that should remain unchanged")
 
