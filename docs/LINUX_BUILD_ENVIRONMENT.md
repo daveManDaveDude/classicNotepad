@@ -98,8 +98,11 @@ CLASSIC_NOTEPAD_THEME=dark ./build-ubuntu/ClassicNotepadGtk
 
 ## Current Linux Capability Notes
 
-- Files at or above 48 MiB use the mapped, virtualized large-document view rather than materializing the source in `GtkTextBuffer`. Automation exposes bounded `getLargeFileState` and `getLargeFileTextRange` diagnostics, and `tests/automation/test_large_file_mode.py` verifies Linux edit/undo/save/reopen behavior with a real 48 MiB fixture.
-- File/edit/find/replace/go-to/format/view/status/printing workflows are covered by the shared automation suite.
+- Word Wrap starts on. Use `Format > Word Wrap` to switch to horizontal scrolling.
+- The GTK large-file editor handles files of 48 MiB and up, plus smaller Unicode files containing lines of 131,072 characters or longer. It measures wrapped text around the current position. The first screen can appear while indexing continues. Changes and saves wait for complete validation.
+- Ordinary notes support Page Setup and Print. Large files support editing, Undo, Find, Replace, Go To and streamed saves. The clipboard limit in the large-file editor is 16 Mi UTF-16 units.
+- Both editors save through a temporary file in the destination folder. The Linux writer keeps existing permission bits and follows symbolic links. It refuses read-only files and directories. New files start with owner-only permissions.
+- `tests/automation/test_large_file_mode.py` generates a 150 MiB, four-line coordinate file for scrolling checks, plus smaller files that test editing, Undo, saving and reopening. `getLargeFileState` and `getLargeFileTextRange` expose the visible range and bounded text for automation.
 - Linux spell checking is available when CMake finds `libspelling-1` and Ubuntu has the GB Hunspell dictionary installed. If the backend or dictionary is absent, `getCapabilities` reports a non-available `spellCapability`, and spelling commands return graceful unavailable responses.
 - Linux dark mode is available through the shared appearance state. `getCapabilities` reports `appearanceTheme`, `effectiveAppearance`, `darkMode`, and `highContrast`; high-contrast GTK themes suppress custom light/dark colors.
 
