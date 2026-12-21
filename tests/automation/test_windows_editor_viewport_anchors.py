@@ -63,6 +63,7 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
     def test_horizontal_and_vertical_anchors_survive_layout_and_theme_cycles(self):
         for theme in ("light", "dark"):
             with self.subTest(theme=theme), ClassicNotepadDriver(automation_binary(), "windows") as app:
+                app.command("setWordWrap", enabled=False)
                 _, anchor, selection, modified = self._scroll_both_axes(app, theme)
                 for width, height, visible, next_theme in (
                     (1050, 760, False, "light"),
@@ -91,6 +92,7 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
         )
         for theme in ("light", "dark"):
             with self.subTest(theme=theme), ClassicNotepadDriver(automation_binary(), "windows") as app:
+                app.command("setWordWrap", enabled=False)
                 app.command("setAppearanceTheme", theme=theme)
                 app.command("resizeEditorViewport", width=900, height=720)
                 for text, horizontal_visible, vertical_visible in cases:
@@ -104,7 +106,9 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
                 app.command("sendEditorHorizontalScroll", scrollCommand=1)  # SB_LINERIGHT
                 before = app.command("getEditorWidthState")["editorWidth"]
                 self.assertGreater(before["horizontalOffset"], 0, before)
-                app.command("resizeEditorViewport", width=1500, height=1000)
+                # Fit the measured row, including at larger desktop font scales.
+                fit_width = max(1500, before["documentWidth"] + 80)
+                app.command("resizeEditorViewport", width=fit_width, height=1000)
                 clamped = app.command("getEditorWidthState")["editorWidth"]
                 self.assertFalse(clamped["horizontalScrollBarVisible"], clamped)
                 self.assertEqual(clamped["horizontalMaximumOffset"], 0, clamped)
@@ -115,6 +119,7 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
         rows[40] += "W" * 5000
         text = "\r\n".join(rows)
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("resizeEditorViewport", width=980, height=720)
             app.command("setFont", font="Arial 11")
@@ -163,6 +168,7 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
         long_row = "W" * 300000
         text = "\r\n".join([long_row] + [f"row {index:04d} " + "i" * 64 for index in range(1200)])
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setAppearanceTheme", theme="light")
             app.command("setFont", font="Arial 11")
             app.command("setText", text=text)
@@ -219,6 +225,7 @@ class WindowsEditorViewportAnchorTests(unittest.TestCase):
         )
         for payload in payloads:
             with self.subTest(length=len(payload)), ClassicNotepadDriver(automation_binary(), "windows") as app:
+                app.command("setWordWrap", enabled=False)
                 initial = "head\r\nREPLACE\r\ntail"
                 app.command("setText", text=initial)
                 app.command("setSelection", start=6, end=13)

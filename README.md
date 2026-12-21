@@ -3,78 +3,45 @@
 <img width="931" height="300" alt="image" src="https://github.com/user-attachments/assets/2fa66227-88b2-4052-9a6d-071b25944fbf" />
 
 
-Classic Notepad is a single-document native desktop recreation of classic Windows Notepad, with Win32, GTK4 Linux, and AppKit macOS targets in the same repository. It keeps the plain local editor feel: one window, one text document, native desktop dialogs, no tabs, no cloud features, no telemetry, and no editor extras that would pull it away from the classic experience.
+Classic Notepad opens one local text file in one window. It keeps the classic menu bar, native file dialogs, Find, Replace and Go To. It adds dark mode, British English spell checking and support for very large text files. There are no tabs, cloud features or telemetry.
 
-Current version: [`1.3.2`](VERSION).
+**Word Wrap starts on in Windows and Linux.** Use `Format > Word Wrap` to switch it off for the current session. On Windows, press `Alt+O` and then `W`. Wrapping changes how text is displayed. It never inserts line breaks in the file.
 
-The feature list describes implemented product behavior; it is not a blanket statement that every platform, Windows version, or visible-app path has completed qualification. The current Windows evidence and remaining qualification gaps are tracked in [Windows reliability status](docs/WINDOWS_RELIABILITY_STATUS.md).
+Current version [`1.3.2`](VERSION). The project uses C++17, CMake and native desktop controls.
 
-The project is built with C++17, native platform UI layers, and CMake. It is intended to be opened, built, tested, and debugged from Visual Studio Code or the platform build scripts.
-
-## Platform Targets
-
-| Platform | App | Status |
+| Platform | App | Toolkit |
 | --- | --- | --- |
-| Windows | `ClassicNotepad.exe` | Native Win32 target with platform automation; current Release evidence covers Windows 11 build 26200 / VS2026 x64. The supported-Windows matrix and full visible-app qualification remain open. |
-| Linux | `ClassicNotepadGtk` | GTK4 implementation with platform-specific automation and optional `libspelling` British English spell checking. This Windows qualification record does not qualify Linux runtime behavior. |
-| macOS | `ClassicNotepadMac.app` | AppKit implementation with platform-specific automation, AppKit spelling/appearance integration, and universal Release build support. This Windows qualification record does not qualify macOS runtime behavior. |
+| Windows | `ClassicNotepad.exe` | Win32 |
+| Linux | `ClassicNotepadGtk` | GTK4 with optional libspelling |
+| macOS | `ClassicNotepadMac.app` | AppKit |
 
-## Feature Surface
+## Everyday editing on Windows and Linux
 
-- Native Win32 desktop app with a classic menu bar and multiline `EDIT` control.
-- Single-document workflow with the title format `Untitled - Classic Notepad`.
-- Dirty-state tracking with a leading `*` in the window title.
-- Save confirmation before New, Open, or Exit discards unsaved edits.
-- Command-line file open through the first argument.
-- Missing command-line files can be created after confirmation.
-- `File > New`, `Open...`, `Save`, `Save As...`, `Page Setup...`, `Print...`, and `Exit`.
-- `Edit > Undo`, `Cut`, `Copy`, `Paste`, `Delete`, `Find...`, `Find Next`, `Replace...`, `Go To...`, `Select All`, and `Time/Date`.
-- `Format > Word Wrap` and `Font...`.
-- `View > Status Bar`.
-- `Help > About Classic Notepad`.
-- Right-click editor context menu with edit commands and spelling actions.
-- Find and Replace use the standard Windows modeless dialogs.
-- Go To uses a small native dialog with range validation.
-- Format > Word Wrap is available in both the native and mapped editor and can be opened with `Alt+O`, then `W`. Toggling native EDIT word wrap recreates that control and clears its native Undo history; text, selection, and modified state are preserved, while its vertical scroll position can reset during recreation. Mapped-editor wrap changes preserve its document and Undo history.
-- Font selection uses the standard Windows font dialog.
-- Status bar shows line, column, character count, detected line endings, and detected encoding.
-- Page Setup stores margins and printer settings for the current app session.
-- Print uses the standard Windows print dialog and sends plain Unicode text through GDI using the selected editor font.
-- Automatic dark-mode matching for the main window, editor, status bar, menu bar, resize grip, and scrollbars.
-- Custom dark-mode menu bar and scrollbars so the app remains readable when Windows is in dark mode.
-- Shared `System` / `Light` / `Dark` appearance state with `CLASSIC_NOTEPAD_THEME` test override.
-- Windows spell checking for British English (`en-GB`) when that language is installed.
-- Spell checking runs over the visible editor region, draws red wavy underlines, and offers right-click suggestions.
-- Spell check context actions include suggestions, Ignore Once, and Add to Dictionary.
-- Keyboard accelerators: `Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+F`, `F3`, `Ctrl+H`, `Ctrl+G`, `Ctrl+A`, `F5`, `Ctrl+Z`, `Ctrl+X`, `Ctrl+C`, `Ctrl+V`, and `Del`.
-- Focused console tests for encoding, line-ending, document round-trip, metadata, new-file, and spelling text utility behavior.
-- Shared JSON-lines automation runner with platform-specific suites; passing a platform run does not establish full visible-app or cross-platform parity.
+- Each launch opens its own window. Use `File > Open` to change documents in the current window. A leading `*` marks unsaved changes. New, Open and Exit prompt before discarding edits.
+- Use `Ctrl+F` to find text, `F3` for the next match, `Ctrl+H` to replace and `Ctrl+G` to jump to a line. The status bar shows the logical line and column, character count, line endings and encoding.
+- The Format menu changes the font and wrapping. The View menu toggles the status bar. Right-click for editing commands and spelling suggestions when available.
+- Windows uses the standard Find and Replace dialogs and the system font picker. `F5` inserts the time and date. Page Setup and Print are available for ordinary documents.
+- On Windows, switching Word Wrap keeps your selection, reading position and pending Undo. In an ordinary note, press `Ctrl+Z` to undo the last edit and press it again to redo that edit.
 
-## Current Windows Qualification
+## Large files and very long lines
 
-The latest review-reconciled Windows Release evidence set passed on Windows 11 build 26200 with Visual Studio 2026 x64. It passed the Release build, all 11 registered CTest targets, and the selected Ordinary automation suite. The same binary also passed the manifest-defined Stress, Failure, and Full suites. See [the evidence summary and open gates](docs/WINDOWS_RELIABILITY_STATUS.md).
+Windows and Linux automatically use the large-file editor for files of **48 MiB or more**. A smaller Unicode file also uses it if any line reaches **131,072 native text units** (UTF-16 units on Windows, wide characters on Linux). This covers data such as a map polygon or a minified JSON file with millions of characters on one line.
 
-The Phase C real operating-system clipboard smoke and the broader supported-Windows/visible-app matrix remain open. The native paste measurements use a controlled provider through the production `WM_PASTE` handler and do not substitute for the real clipboard test.
+- The wheel, arrows and page keys move through wrapped rows. The scrollbar can travel within a single long line, and the last page includes the end of the text. A distant scrollbar jump estimates where to begin wrapping, then measures the nearby text with the current font.
+- The editor maps the original file, indexes it in bounded pieces and stores edits separately. It lays out just the text around the visible area. Find scans from your current position in the chosen direction.
+- Large files support ASCII, UTF-8 with or without a BOM and UTF-16 LE with a BOM. Legacy ANSI files use the ordinary editor only, below the file size threshold.
+- Clipboard operations are limited to 16 Mi UTF-16 units in this view. The default Undo budget is 64 MiB. Printing is unavailable for documents opened in this view, including smaller files with very long lines.
+- Windows validates the file before replacing the current document. Linux can show the first indexed text while the rest is checked. Editing and saving wait for a complete index. When the current note has unsaved changes, Linux also validates the new file before switching.
+
+The regression suite creates a 150 MiB, four-line coordinate file and checks scrolling, selection, editing and Undo deep inside the first line. The file is generated locally during the test.
 
 ## Linux GTK Target
 
-The Linux target builds as `ClassicNotepadGtk` on Ubuntu/WSL with GTK4. Its platform-specific automation covers shared feature areas; run the Linux build and automation commands below to gather Linux runtime evidence. The Windows qualification record above does not qualify Linux behavior.
-
-Files of 48 MiB or larger use a Linux-specific virtualized GTK drawing surface backed by the shared mapped-source piece tree. The first viewport is indexed synchronously, complete indexing continues in the background, and visible rows are decoded on demand. Large-file typing, selection, undo, bounded clipboard access, search, Replace All, atomic streaming Save As, status diagnostics, and reopening are routed through the edited tree instead of `GtkTextBuffer`.
-
-- File workflow, command-line open, missing command-line file creation, dirty title metadata, and save/open behavior.
-- Encoding and line-ending round trips through the shared document core.
-- Edit commands, find/replace/go-to, word wrap, font metadata, status bar, and status metadata.
-- `File > Page Setup...` and `File > Print...` with native GTK print/page setup APIs plus deterministic automation print sink coverage.
-- `Help > About Classic Notepad`.
-- Automation capability reporting for platform differences.
-
-Accepted Linux v1 capability differences:
-
-- Spell checking is optional on Linux. With `libspelling-1-dev` and `hunspell-en-gb`, `getCapabilities` reports `spellCheck: true`; without them, spelling commands return graceful unavailable results.
-- Dark mode is implemented through the shared appearance state. Set `CLASSIC_NOTEPAD_THEME=system`, `CLASSIC_NOTEPAD_THEME=light`, or `CLASSIC_NOTEPAD_THEME=dark`; `getCapabilities` reports `appearanceTheme`, `effectiveAppearance`, `darkMode`, and `highContrast`.
+See [Linux build and test instructions](docs/LINUX_BUILD_ENVIRONMENT.md) for Ubuntu and WSL. The GTK app uses `GtkTextBuffer` for ordinary notes and a drawing area for the shared large-file editor. The application icon is embedded in the executable. Install `libspelling-1-dev` and `hunspell-en-gb` for British English spelling. Appearance follows the desktop or the `CLASSIC_NOTEPAD_THEME` override (`system`, `light` or `dark`).
 
 ## macOS AppKit Target
+
+See the [Mac handover](docs/MACOS_LARGE_FILE_TEST_HANDOFF.md) for the remaining Word Wrap and long-line work, the four-line test case and verification steps.
 
 The macOS target builds as `ClassicNotepadMac.app`. It opens one plain-text AppKit window and quits when the window closes. It supports command-line file open, missing-file creation prompts, unsaved-change prompts, Find/Find Next/Replace, Go To, word wrap, fonts, a status bar, and AppKit appearance overrides.
 
@@ -151,22 +118,11 @@ lipo -archs build-macos-universal/ClassicNotepadMac.app/Contents/MacOS/ClassicNo
 
 ## Text File Behavior
 
-- New files save as UTF-8 without BOM and CRLF line endings.
-- UTF-8 with BOM is detected and saved with BOM.
-- UTF-8 without BOM is detected and saved without BOM.
-- UTF-16 LE with BOM is detected and saved with BOM.
-- For ordinary files without a BOM, invalid UTF-8 falls back to the system ANSI code page on Windows and to the portable Windows-1252 decoder on macOS and Linux. The mapped editors require valid Unicode.
-- Normal Save preserves the detected encoding.
-- Save As preserves the current document encoding; there is no encoding picker.
-- CRLF, LF, and CR line endings are detected.
-- The Win32 edit control normalizes line endings while editing.
-- Normal Save writes the line-ending style detected when the file was opened.
-- Mixed line endings are tracked as mixed and saved using the dominant detected style.
-- On Windows, source files at or above 48 MiB are routed to the editable large-document control; ordinary files continue to use the multiline Win32 `EDIT` control. The mapped control keeps the immutable source in a 64-bit mapping and overlays edits with a balanced randomized piece tree. Subtree summaries track UTF-16 units, logical line breaks, and CR/LF boundary state for edited-document coordinates and rendering. The scanner publishes bounded source pieces and UTF-8 decoding checkpoints.
-- The Windows large-document implementation handles UTF-8 (with or without BOM), ASCII, and UTF-16 LE with BOM; invalid UTF-8 and legacy ANSI input are reported rather than decoded lossily. Its tested command surface includes editing, selection, bounded clipboard operations, undo, asynchronous find/Replace All, 64-bit Go To, Time/Date, visible-region wrap/spelling, Save, and Save As without materializing the full document in a `std::wstring`. Save streams a generation to a sibling temporary file and rebases after a successful replacement. See the status page for evidence and qualification limits.
-- Inserted text is stored in append-only chunks of at most 64 Ki UTF-16 code units. Undo retains edit descriptions and changed text up to a configurable 64 MiB default; oldest records are evicted when the limit is exceeded. A successful save/rebase discards unreachable inserted chunks and establishes a new saved-generation marker. Clipboard materialization is capped at 16 Mi UTF-16 code units and reports a visible error above that bound. Wrapped layout and spelling retain only the visible viewport plus a small margin. Printing remains explicitly unavailable for mapped large documents because the existing print path is bounded to the normal editor control.
-- On macOS, both editors write and flush a temporary file in the destination folder before replacing the destination. If the final rename fails, the error reports the path of the complete recovery copy. The editor updates the document path and saved state only after replacement succeeds.
-- Windows also uses temporary-file replacement. The portable fallback has not been qualified for the same failure and atomicity guarantees. See [the Windows reliability status](docs/WINDOWS_RELIABILITY_STATUS.md) and the historical plan's retained portable-save note.
+- New files use UTF-8 without a BOM and Windows (CRLF) line endings.
+- Open detects UTF-8, UTF-8 with a BOM and UTF-16 LE with a BOM. For ordinary files with legacy text, Windows uses the system ANSI code page. Linux and macOS use Windows-1252. The large-file editors require valid Unicode.
+- Save and Save As preserve the detected encoding and the CRLF, LF or CR line-ending style. Mixed files are labelled as mixed and use their dominant line ending on save.
+- Windows, Linux and macOS write to a temporary file in the destination folder before replacing the original. The Linux writer follows existing symbolic links, preserves ordinary permission bits and refuses read-only files. New Linux files start with owner-only permissions.
+- On macOS, if the final rename fails, the error reports the path of the complete recovery copy. The editor updates the document path and saved state only after replacement succeeds.
 
 ## Spell Checking
 
@@ -184,28 +140,23 @@ To install the language support on Windows 10 or Windows 11:
 4. Install the language features that include basic typing or proofing support.
 5. Restart Classic Notepad.
 
-## Required Free Software On Windows
+## Building on Windows
 
-Install these before building:
+Install [Visual Studio Build Tools or Community](https://visualstudio.microsoft.com/downloads/) with **Desktop development with C++**, the MSVC x64/x86 tools, a Windows SDK and **C++ CMake tools for Windows**. The scripts support Visual Studio 2026, 2022 and 2019. They check for CMake on `PATH` and in the Visual Studio and standalone installation folders. Python 3 runs the automation tests.
 
-1. [Visual Studio Code](https://code.visualstudio.com/).
-2. VS Code extension: `ms-vscode.cpptools` / **C/C++**.
-3. [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) or Visual Studio Community. Visual Studio 2019 Build Tools also works.
+The default Visual Studio Release build links the C++ runtime into `ClassicNotepad.exe`. You can copy the executable on its own. The editor, menus and scrollbars scale with the Windows system DPI.
 
-Recommended VS Code extension:
+To build and test in a separate folder without incrementing `VERSION`, run the following commands.
 
-- `ms-vscode.cmake-tools` / **CMake Tools**.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Configuration Release -SkipVersionIncrement -BuildDirectory out\win
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configuration Release -BuildDirectory out\win
+.\out\win\Release\ClassicNotepad.exe
+```
 
-When installing Visual Studio Build Tools or Visual Studio Community, select:
+Both scripts default to `build`. The build script reuses a compatible Visual Studio generator. If CMake's cache belongs to another source folder, build folder, generator or platform, select a different `-BuildDirectory`. The script leaves the existing folder intact.
 
-- Workload: **Desktop development with C++**.
-- Component: **MSVC C++ x64/x86 build tools**.
-- Component: **Windows SDK**. The Windows 11 SDK is recommended; the build also works with a current Windows 10 SDK.
-- Component: **C++ CMake tools for Windows**.
-
-You do not need paid Visual Studio. Visual Studio Build Tools plus VS Code is enough.
-
-The build script first looks for `cmake` on `PATH`, then looks for the CMake copy installed with Visual Studio's C++ CMake tools, then checks common standalone CMake install locations. It supports the Visual Studio 2022 and 2019 CMake generators, with 2022 recommended for a fresh machine.
+[VS Code](https://code.visualstudio.com/) with the C/C++ extension (`ms-vscode.cpptools`) is optional. The repository also recommends `ms-vscode.cmake-tools`.
 
 ## VS Code Setup
 
@@ -282,7 +233,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configur
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configuration Debug -Suite Full
 ```
 
-The checked-in suite manifest lists test IDs and requires Ordinary, Stress, and Failure to be a disjoint partition of Full. Current discovery contains 39 Ordinary, 45 Stress, and 36 Failure tests (120 total). Direct calls to `run_automation_tests.py` default to Full; `--list` validates the manifest and reports selected IDs without launching the app.
+The [suite manifest](tests/automation/test_suite_manifest.json) groups 125 tests into 41 Ordinary, 48 Stress and 36 Failure cases. Full includes all three groups. Platform-specific tests are skipped on other operating systems. Running `run_automation_tests.py` directly selects Full by default. Use `--list` to validate the manifest and see the selected tests without launching the app.
+
+On Windows, the runner uses a separate desktop so tests can open menus without taking keyboard focus from your work. Pass `--visible` to the Python runner to watch the app on your current desktop. The menu tests direct key messages to the test window.
 
 Run the Windows Release verification gate with Visual Studio 2026, 2022, or 2019 C++ x64 tools, CMake/CTest, and Python 3 available:
 
@@ -356,23 +309,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\clean.ps1
 
 ## Manual CMake Commands
 
-The scripts are the recommended path because they locate CMake and choose a supported Visual Studio generator. On a current Visual Studio 2022 setup, the underlying commands are:
+To configure manually, choose a generator installed on your computer and supported by `cmake --help`. For Visual Studio 2026 use the following commands.
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
 ```
 
-If only Visual Studio 2019 Build Tools are installed, the script automatically uses:
-
-```powershell
-cmake -S . -B build -G "Visual Studio 16 2019" -A x64
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
-```
-
-The Visual Studio generator is used intentionally because it works with free Visual Studio Build Tools and does not require installing Ninja separately.
+The corresponding generator names for earlier versions are `Visual Studio 17 2022` and `Visual Studio 16 2019`.
 
 ## Troubleshooting
 
@@ -382,11 +327,7 @@ Install **C++ CMake tools for Windows** from the Visual Studio Installer, or ins
 
 ### `No supported Visual Studio CMake generator was found`
 
-Install Visual Studio Build Tools 2022 or 2019 with the **Desktop development with C++** workload.
-
-### `Visual Studio 17 2022 could not find any instance of Visual Studio`
-
-Open the Visual Studio Installer and install **Visual Studio Build Tools 2022** with the **Desktop development with C++** workload. You can also install Visual Studio Build Tools 2019; the script will use the 2019 generator if that is the supported generator on the machine.
+Check that Visual Studio 2026, 2022 or 2019 has the **Desktop development with C++** workload and that the CMake on `PATH` supports the installed version.
 
 ### F5 says `cppvsdbg` is unknown
 
@@ -422,11 +363,15 @@ src/
   text_metadata.cpp, .h          Shared status metadata labels and character counts
   spell_text_utils.cpp, .h       Word range and spelling range helpers
   file_io.h, ansi_encoding.h     Platform seams used by the shared core
+  large_document.cpp, .h         Large text storage, editing and search
+  large_file_index.cpp, .h       Streaming index and encoding validation
+  large_file_wrap.cpp, .h        Shared wrapped-row layout and scrolling
   platform/
     portable/                    Portable fallback file/ANSI helpers
     windows/
       app.cpp, app.h             Win32 application, menus, dialogs, editor, printing, theme, spell UI
       main.cpp                   Win32 entry point
+      large_file_view.cpp, .h    Win32 view for large files and long lines
       spell_check.cpp, .h        Windows Spell Checking API wrapper
       resources.rc, resource.h   Menus, accelerators, dialogs, and version/icon resources
       win32_platform.h           Common Win32 compile definitions
@@ -436,6 +381,8 @@ src/
       gtk_automation.cpp, .h     Linux JSON-lines automation controller
       gtk_dialogs.cpp, .h        GTK file, find, replace, go-to, font, error, and About dialogs
       gtk_main.cpp               GTK entry point
+      gtk_large_file_view.cpp, .h  GTK view for large files and long lines
+      file_io_linux.cpp, atomic_save.h  Linux file operations
       gtk_spelling.cpp, .h       Optional GTK/libspelling British English spell service
     macos/
       Info.plist.in             macOS app bundle metadata template
@@ -452,12 +399,14 @@ assets/
   icons/                     Application icon resources
 
 docs/
-  README.md                  Index for planning, research, and review notes
+  README.md                  Build and test notes
   LINUX_BUILD_ENVIRONMENT.md Ubuntu/WSL setup and Linux verification commands
+  MACOS_LARGE_FILE_TEST_HANDOFF.md  Remaining AppKit work and test cases
 
 tests/
   text_conversion_tests.cpp   Console tests for text/document/spell utility behavior
   macos_editor_tests.mm       AppKit input, layout, and file safety tests
+  large_file_wrap_tests.cpp   Wrapped scrolling and indexing boundaries
   linux_spelling_probe.cpp    Ubuntu-only libspelling/dictionary probe when available
   automation/                 Shared Windows/Linux/macOS semantic automation suite
 
@@ -467,7 +416,7 @@ scripts/
   build-macos.sh             Configure and build the macOS AppKit target
   package-macos.sh           Build, ad-hoc sign, verify, test, and zip the universal macOS app
   test-macos.sh              Run macOS CTest targets
-  test.ps1                   Run CTest
+  test.ps1                   Run CTest and the selected Windows automation suite
   clean.ps1                  Remove generated build output
 ```
 
@@ -481,23 +430,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configur
 python .\tests\automation\run_automation_tests.py --binary .\build\Debug\ClassicNotepad.exe --platform windows
 ```
 
-The current Windows Release evidence reports all 11 registered CTest targets passing:
-
-```text
-TextConversionTests
-DocumentTransitionCoordinatorTests
-LargeTextWidthSummaryTests
-LargeTextSummaryTests
-InsertedTextValidationTests
-WindowsAnsiEncodingTests
-WindowsMappedSourceTests
-WindowsTextBoundaryTests
-WindowsSpellingOccurrenceTests
-WindowsMenuTextTests
-TextConversionPortableSmokeTests
-```
-
-The exact retained Windows Release record, same-binary automation results, and their hashes are listed in [Windows reliability status](docs/WINDOWS_RELIABILITY_STATUS.md). Other Windows versions/builds and the wider visible-app, DPI, input, and lifetime matrix remain unqualified.
+There are 12 Windows CTest targets, including `LargeFileWrapTests`. The [historical Windows results](docs/WINDOWS_RELIABILITY_STATUS.md) refer to earlier binaries and their original test counts. They also list outstanding checks across Windows versions, display settings and real clipboard providers.
 
 Linux GTK build and automation commands are:
 

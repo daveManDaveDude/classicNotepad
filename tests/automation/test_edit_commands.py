@@ -19,6 +19,10 @@ class EditCommandTests(unittest.TestCase):
             app.command("setSelection", start=1, end=4)
             app.command("copy")
             app.command("setSelection", start=6, end=6)
+            if automation_platform() in ("windows", "linux"):
+                app.command("copy")
+                app.command("cut")
+                self.assertEqual(app.command("getText")["text"], "abcdef")
             app.command("paste")
             self.assertEqual(app.command("getText")["text"], "abcdefbcd")
 

@@ -523,6 +523,13 @@ std::string BuildLargeFileStateObject(const GtkLargeFileView::State& state)
            << ",\"caretLine\":" << state.caretLine
            << ",\"caretColumn\":" << state.caretColumn
            << ",\"topLine\":" << state.topLine
+           << ",\"wordWrap\":" << (state.wordWrap ? "true" : "false")
+           << ",\"viewportLastSegmentStart\":" << state.viewportStart
+           << ",\"viewportEnd\":" << state.viewportEnd
+           << ",\"visibleLineCount\":" << state.visibleRows
+           << ",\"verticalScrollPosition\":" << state.scrollPosition
+           << ",\"verticalScrollRangeMaximum\":" << state.scrollMaximum
+           << ",\"verticalScrollPage\":" << state.scrollPage
            << ",\"pieceCount\":" << state.pieceCount
            << ",\"insertedBufferBytes\":" << state.insertedBufferBytes
            << ",\"firstUsableMilliseconds\":" << state.firstUsableMilliseconds
@@ -661,19 +668,6 @@ std::size_t ClampSelectionValue(long long value)
     return static_cast<std::size_t>(std::min<long long>(value, static_cast<long long>(G_MAXINT)));
 }
 
-std::wstring SelectedText(GtkNotepadApp& app)
-{
-    const GtkNotepadApp::AutomationSelection selection = app.GetSelection();
-    if (selection.end <= selection.start) {
-        return {};
-    }
-
-    const std::wstring text = app.GetText();
-    const std::size_t start = std::min(selection.start, text.size());
-    const std::size_t end = std::min(selection.end, text.size());
-    return start < end ? text.substr(start, end - start) : std::wstring();
-}
-
 std::string HandleCommand(GtkNotepadApp& app, std::wstring& testClipboard, const JsonObject& request, bool& shouldClose)
 {
     const long long id = GetNumber(request, "id").value_or(0);
@@ -765,6 +759,7 @@ std::string HandleCommand(GtkNotepadApp& app, std::wstring& testClipboard, const
     }
 
     if (name == L"getText") {
+        if (app.IsLargeFileMode()) return BuildErrorResponse(id, L"Use getLargeFileTextRange for a mapped document.");
         ResponseWriter response(id, true);
         response.AddString("text", app.GetText());
         return response.Finish();
@@ -805,6 +800,18 @@ std::string HandleCommand(GtkNotepadApp& app, std::wstring& testClipboard, const
     }
 
     if (name == L"getLargeFileState") {
+        ResponseWriter response(id, true);
+        response.AddRaw("largeFile", BuildLargeFileStateObject(app.GetLargeFileState()));
+        return response.Finish();
+    }
+
+    if (name == L"sendLargeFileVerticalScroll") {
+        const auto command = GetNumber(request, "scrollCommand").value_or(-1);
+        const auto position = GetNumber(request, "trackPosition").value_or(0);
+        if (command < 0 || command > 7 || position < 0 || position > G_MAXINT ||
+            !app.ScrollLargeFile(static_cast<int>(command), static_cast<int>(position))) {
+            return BuildErrorResponse(id, L"Could not scroll the large document.");
+        }
         ResponseWriter response(id, true);
         response.AddRaw("largeFile", BuildLargeFileStateObject(app.GetLargeFileState()));
         return response.Finish();
@@ -853,19 +860,18 @@ std::string HandleCommand(GtkNotepadApp& app, std::wstring& testClipboard, const
         return ResponseWriter(id, true).Finish();
     }
 
-    if (name == L"copy") {
-        testClipboard = SelectedText(app);
-        return ResponseWriter(id, true).Finish();
-    }
-
-    if (name == L"cut") {
-        testClipboard = SelectedText(app);
-        app.DeleteSelection();
+    if (name == L"copy" || name == L"cut") {
+        std::wstring text, error;
+        if (!app.GetSelectedText(text, error)) return BuildErrorResponse(id, error);
+        if (!text.empty()) {
+            testClipboard = std::move(text);
+            if (name == L"cut") app.DeleteSelection();
+        }
         return ResponseWriter(id, true).Finish();
     }
 
     if (name == L"paste") {
-        app.InsertText(testClipboard);
+        if (!testClipboard.empty()) app.InsertText(testClipboard);
         return ResponseWriter(id, true).Finish();
     }
 

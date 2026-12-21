@@ -9,6 +9,7 @@
 #include "spelling.h"
 #include "spell_text_utils.h"
 #include "text_metadata.h"
+#include "text_search_semantics.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -896,6 +897,24 @@ void TestLargeFileBoundedPieceBuilder()
     }
 
     {
+        const std::string block = "XY\t-4.011234, 53.111543\r\n1234567890\rABC\t789\n"
+            "\xf0\x9f\x98\x80" "ABC\xc3\xa9" "defghi\tjklm";
+        std::vector<std::uint8_t> bytes;
+        for (int i = 0; i < 48; ++i) bytes.insert(bytes.end(), block.begin(), block.end());
+        for (const auto limit : {4U, 7U, 16U, 255U, 65536U}) {
+            std::vector<LargeFilePieceSummary> runs, scalar;
+            Expect(BuildPieceSummaries(LargeFileEncoding::Utf8, bytes, 3, {}, runs, limit, limit - 1) &&
+                BuildPieceSummaries(LargeFileEncoding::Utf8, bytes, 3, {1U}, scalar, limit, limit - 1) &&
+                SamePieceSummaries(runs, scalar),
+                "ASCII runs preserve all scalar, line and tab summaries across piece edges");
+        }
+        bytes.back() = 0;
+        std::vector<LargeFilePieceSummary> runs;
+        Expect(!BuildPieceSummaries(LargeFileEncoding::Utf8, bytes, 0, {}, runs),
+            "ASCII runs stop at an embedded NUL");
+    }
+
+    {
         std::vector<std::uint8_t> payload(65535U, static_cast<std::uint8_t>('a'));
         payload.insert(payload.end(), {0xF0U, 0x9FU, 0x98U, 0x80U});
         std::vector<LargeFilePieceSummary> whole;
@@ -1308,6 +1327,21 @@ void TestLargeFileScrollMapping()
             mapping.TopToPosition(mapping.MaximumTop()) ==
                 static_cast<int>(mapping.MaximumPosition()),
             "Large-count thumb conversion preserves first and last-page endpoints without overflow");
+    }
+}
+
+void TestAsciiSearch()
+{
+    using namespace classic_notepad;
+    for (wchar_t left = 0; left < 128; ++left) {
+        Expect(IsSearchWordUnit(left) == (left == L'_' || std::iswalnum(left) != 0),
+            "ASCII words include digits and underscores but exclude punctuation");
+        for (wchar_t right = 0; right < 128; ++right) {
+            Expect(SearchCodeUnitsEqual(left, right, true) == (left == right),
+                "Case-sensitive ASCII comparison is exact");
+            Expect(SearchCodeUnitsEqual(left, right, false) == (std::towlower(left) == std::towlower(right)),
+                "Case-insensitive ASCII comparison folds only letters");
+        }
     }
 }
 
@@ -1782,12 +1816,27 @@ void TestLargeDocumentBoundedStreamingAndCancellation()
     error.clear();
     Expect(large.Find(L"needle", 0U, true, false, true, match, error) &&
             match.start == needleOffset && match.length == 6U,
-        "Find scans the large original source through bounded StreamText decoding");
+        "Find scans the large original source in bounded blocks");
     bool findRequestsBounded = !largeState->reads.empty();
     for (const ReadRequest& request : largeState->reads) {
         findRequestsBounded = findRequestsBounded && request.length <= 64U * 1024U;
     }
     Expect(findRequestsBounded, "Find source reads remain bounded to 64 KiB");
+    for (bool forward : {true, false}) {
+        largeState->reads.clear();
+        const auto start = forward ? needleOffset - 10 : needleOffset + 10;
+        Expect(large.Find(L"needle", start, true, false, forward, match, error) &&
+                match.start == needleOffset && match.length == 6U &&
+                largeState->reads.size() == 1U && largeState->reads[0].offset >= start - 65536U,
+            "Find starts at the requested position and stops at a nearby match");
+
+        const auto across = forward ? needleOffset - 65533U : needleOffset + 65539U;
+        Expect(large.Find(L"NEEDLE", across, false, false, forward, match, error) &&
+                match.start == needleOffset && match.length == 6U,
+            "Find carries a partial match across a block boundary in both directions");
+        Expect(!large.Find(L"needle", start, true, true, forward, match, error) && error.empty(),
+            "Whole-word Find rejects a substring inside a word");
+    }
 
     largeState->reads.clear();
     bool replaceAllCancelled = false;
@@ -1809,7 +1858,7 @@ void TestLargeDocumentBoundedStreamingAndCancellation()
     Expect(backward.Initialize({LargeDocumentOriginalPiece{
             0U, backwardState->bytes.size(), backwardState->bytes.size(), 0U, L'z', L'a', true,
             PlainWidthSummary(backwardState->bytes.size()), true}}, error),
-        "Backward Find cancellation fixture initializes with an early candidate");
+        "Backward Find cancellation fixture initializes with a distant candidate");
 
     backwardState->cancelOnRead = 2U;
     bool cancelBackward = false;
@@ -1822,19 +1871,19 @@ void TestLargeDocumentBoundedStreamingAndCancellation()
     Expect(!foundAfterCancel && error == L"The operation was cancelled." &&
             backwardMatch.start == 0U && backwardMatch.length == 0U &&
             backwardState->reads.size() == 2U && cancelBackward,
-        "Backward Find never reports an early candidate as success after a later read cancellation");
+        "Backward Find stops promptly if cancelled during the second read");
 
     backwardState->reads.clear();
-    backwardState->failFrom = 64U * 1024U;
+    backwardState->shortAt = largeByteCount - 2U * 65536U;
     backwardMatch = {17U, 19U};
     error.clear();
     const bool foundAfterReadFailure = backward.Find(L"z", backward.CharacterCount(), true, false, false,
         backwardMatch, error);
-    backwardState->failFrom = (std::numeric_limits<std::uint64_t>::max)();
+    backwardState->shortAt = (std::numeric_limits<std::uint64_t>::max)();
     Expect(!foundAfterReadFailure && error == L"The mapped source could not be read." &&
             backwardMatch.start == 0U && backwardMatch.length == 0U &&
             backwardState->reads.size() == 2U,
-        "Backward Find never reports an early candidate as success after a later source read failure");
+        "Backward Find reports an incomplete read before reaching a distant candidate");
 
     auto summaryState = std::make_shared<ReaderState>();
     summaryState->bytes.assign(131072U, static_cast<std::uint8_t>('x'));
@@ -1999,18 +2048,13 @@ void TestLargeDocumentCheckpointReuseAndUnicodeWindows()
             "Checkpoint fixture initializes from a B1-sized ASCII descriptor without reading it");
 
         std::wstring oneUnit;
-        Expect(document.ReadRange(8000U, 1U, oneUnit, error) && oneUnit == L"a" && state->reads.size() == 2U,
-            "Cold ASCII read succeeds and records its translation plus code-unit read");
-        Expect(state->reads[0].offset == 0U && state->reads[0].length == 3U * 8000U + 1U,
-            "Cold ASCII translation starts at the source origin and is bounded by target distance");
-
-        state->reads.clear();
-        Expect(document.ReadRange(8001U, 1U, oneUnit, error) && oneUnit == L"a" && state->reads.size() == 2U,
-            "Nearby warm ASCII read succeeds");
-        const CountedLargeDocumentRead translation = state->reads.front();
-        Expect(translation.offset == 4096U && translation.length == 3U * (8001U - 4096U) + 1U &&
-                translation.length < state->bytes.size() - translation.offset,
-            "Warm ASCII translation starts from the interior checkpoint and requests less than the remaining suffix");
+        for (std::uint64_t offset : {8000U, 8001U}) {
+            state->reads.clear();
+            Expect(document.ReadRange(offset, 1U, oneUnit, error) && oneUnit == L"a" &&
+                    state->reads.size() == 1U && state->reads[0].offset == offset &&
+                    state->reads[0].length == 1U,
+                "ASCII lookup reads the exact byte without scanning the prefix");
+        }
     }
 
     {
@@ -3184,6 +3228,7 @@ int main()
     TestLargeFileBoundedPieceBuilder();
     TestLargeFileEditedWidthSummaries();
     TestLargeFileScrollMapping();
+    TestAsciiSearch();
     TestLargeDocumentPieceTable();
     TestLargeDocumentUnicodeBoundaries();
     TestLargeDocumentBoundedStreamingAndCancellation();

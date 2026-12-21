@@ -73,6 +73,7 @@ public:
     bool IsAutomationMode() const;
     bool IsLargeFileMode() const;
     GtkLargeFileView::State GetLargeFileState() const;
+    bool ScrollLargeFile(int command, int position);
     bool GetLargeFileTextRange(std::uint64_t start, std::uint64_t length, std::wstring& text, std::wstring& errorMessage) const;
 
     void HandleNew();
@@ -130,11 +131,12 @@ public:
     AutomationDocumentMetadata GetDocumentMetadata() const;
     std::wstring GetStatusText() const;
     AutomationSelection GetSelection() const;
+    bool GetSelectedText(std::wstring& text, std::wstring& errorMessage) const;
     void SetSelection(std::size_t selectionStart, std::size_t selectionEnd);
     void SelectAll();
     void Undo();
     void Cut();
-    void Copy();
+    bool Copy();
     void Paste();
     void DeleteSelection();
     bool Find(const std::wstring& text, bool matchCase, bool wholeWord, bool searchDown);
@@ -179,11 +181,11 @@ private:
     void SetBufferText(const std::wstring& text, bool markModified);
     void SetInitialTitleAndStatus();
     void ShowNormalEditor();
+    void SetNormalEditorVisible(bool visible);
     bool OpenLargeFile(const std::wstring& path, std::wstring& errorMessage);
     bool MissingFilePath(const std::wstring& path) const;
     std::wstring SuggestedSaveName() const;
     std::wstring GetRawText() const;
-    std::wstring GetSelectedText() const;
     void ReplaceSelection(const std::wstring& text);
     std::wstring BuildTimeDateText() const;
     int CurrentLine() const;
@@ -244,7 +246,7 @@ private:
     bool suppressChange_ = false;
     bool automationMode_ = false;
     bool automationVisible_ = false;
-    bool wordWrap_ = false;
+    bool wordWrap_ = true;
     bool statusBarVisible_ = true;
     classic_notepad::AppearanceTheme appearanceTheme_ = classic_notepad::AppearanceTheme::System;
     bool darkModeEnabled_ = false;

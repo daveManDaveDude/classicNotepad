@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -232,7 +233,12 @@ def main() -> int:
     manifest_bytes = manifest_path.read_bytes()
     started = datetime.now(timezone.utc)
     print(f"Running suite {args.suite}: {len(selected_ids)} tests (Full discovery: {len(discovered_full)}).")
-    result = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult).run(suite)
+    desktop = nullcontext()
+    if os.name == "nt" and args.platform == "windows" and not args.visible:
+        from windows_test_desktop import isolated_desktop
+        desktop = isolated_desktop()
+    with desktop:
+        result = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult).run(suite)
     exit_code = 0 if result.wasSuccessful() else 1
     outcomes = list(result.outcomes.values())
     counts = _summarize_outcomes(len(selected_ids), outcomes)

@@ -16,6 +16,9 @@ GATE_PATH = REPO_ROOT / "scripts" / "verify-windows-release.ps1"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
+EXPECTED_COUNTS = {"Ordinary": 41, "Stress": 48, "Failure": 36, "Full": 125}
+
+
 class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,13 +35,8 @@ class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):
         finally:
             sys.path.remove(str(RUNNER_PATH.parent))
 
-        self.assertEqual(len(discovered), 120)
-        self.assertEqual({name: len(ids) for name, ids in manifest.items()}, {
-            "Ordinary": 39,
-            "Stress": 45,
-            "Failure": 36,
-            "Full": 120,
-        })
+        self.assertEqual(len(discovered), EXPECTED_COUNTS["Full"])
+        self.assertEqual({name: len(ids) for name, ids in manifest.items()}, EXPECTED_COUNTS)
         self.assertEqual(set(manifest["Full"]), set(discovered))
         self.assertEqual(manifest["Full"], list(discovered))
         partition = manifest["Ordinary"] + manifest["Stress"] + manifest["Failure"]
@@ -68,7 +66,7 @@ class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):
             sys.path.remove(str(RUNNER_PATH.parent))
 
     def test_runner_lists_exact_suite_counts_and_keeps_full_default(self):
-        expected = {"Ordinary": 39, "Stress": 45, "Failure": 36, "Full": 120}
+        expected = EXPECTED_COUNTS
         manifest_ids = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["suites"]["Full"]
         for suite, count in expected.items():
             with self.subTest(suite=suite):
@@ -81,7 +79,7 @@ class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):
                 ]
                 result = subprocess.run(command, cwd=REPO_ROOT, text=True, capture_output=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"suite={suite} selected={count} full=120", result.stdout)
+                self.assertIn(f"suite={suite} selected={count} full={expected['Full']}", result.stdout)
                 if suite == "Full":
                     listed_ids = result.stdout.splitlines()[:-1]
                     self.assertEqual(listed_ids, manifest_ids)
@@ -94,7 +92,8 @@ class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertIn("suite=Full selected=120 full=120", default.stdout)
+        full = expected["Full"]
+        self.assertIn(f"suite=Full selected={full} full={full}", default.stdout)
         self.assertEqual(default.stdout.splitlines()[:-1], manifest_ids)
 
     def test_runner_rejects_empty_selected_suite_even_with_exact_partition(self):
@@ -371,11 +370,11 @@ raise SystemExit(64)
         self.assertEqual(record["manifestSha256"], __import__("hashlib").sha256(
             (root / "tests" / "automation" / "test_suite_manifest.json").read_bytes()).hexdigest().upper())
         self.assertTrue(record["automationValidation"]["valid"])
-        self.assertEqual(record["automationValidation"]["counts"]["executed"], 120)
+        self.assertEqual(record["automationValidation"]["counts"]["executed"], EXPECTED_COUNTS["Full"])
         automation = json.loads(Path(record["automationResultsJson"]).read_text(encoding="utf-8"))
         self.assertEqual(automation["resultPath"], record["automationResultsJson"])
         self.assertEqual(automation["executedIds"], automation["selectedIds"])
-        self.assertEqual(automation["counts"]["passed"], 120)
+        self.assertEqual(automation["counts"]["passed"], EXPECTED_COUNTS["Full"])
         for step in record["steps"]:
             self.assertTrue(Path(step["stdoutLog"]).exists(), step["name"])
             self.assertTrue(Path(step["stderrLog"]).exists(), step["name"])

@@ -2,13 +2,14 @@ param(
     [ValidateSet("Debug", "Release", "RelWithDebInfo", "MinSizeRel")]
     [string]$Configuration = "Debug",
     [ValidateSet("Ordinary", "Stress", "Failure", "Full")]
-    [string]$Suite = "Ordinary"
+    [string]$Suite = "Ordinary",
+    [string]$BuildDirectory = (Join-Path $PSScriptRoot "..\build")
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BuildDir = Join-Path $RepoRoot "build"
+$BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
 
 function Invoke-NativeCommand {
     param(

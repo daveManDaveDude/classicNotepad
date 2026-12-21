@@ -158,7 +158,7 @@ function Get-SourceHashSet {
     $extensions = @('.c','.cc','.cpp','.h','.hh','.hpp','.py','.ps1','.json','.md','.txt','.cmake','.rc','.xml','.yml','.yaml','.sh','.bat','.vcxproj','.props','.targets','.manifest','.png','.ico','.in')
     # Docs are written after the qualified command sequence. The source identity
     # covers production, tests, scripts, assets, and build inputs used by it.
-    foreach ($dir in @('src','tests','scripts','assets','clasicNotepadCrossPlatform')) {
+    foreach ($dir in @('src','tests','scripts','assets')) {
         $root = Join-Path $repo $dir
         if (!(Test-Path $root -PathType Container)) { continue }
         foreach ($item in Get-ChildItem -LiteralPath $root -File -Recurse -Force) {

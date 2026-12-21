@@ -108,6 +108,7 @@ class WindowsEditorPasteReliabilityTests(unittest.TestCase):
                 with self.subTest(theme=theme, stage=stage), ClassicNotepadDriver(
                     automation_binary(), "windows"
                 ) as app:
+                    app.command("setWordWrap", enabled=False)
                     app.command("setAppearanceTheme", theme=theme)
                     rows = ["W" * 1200] + [f"line {index:04d}" for index in range(1200)]
                     original_text = "\r\n".join(rows)
@@ -208,6 +209,7 @@ class WindowsEditorPasteReliabilityTests(unittest.TestCase):
 
     def test_native_errspace_dispatch_reports_unchanged_and_partial_outcomes(self):
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setText", text="ABCDEF")
             app.command("setSelection", start=6, end=6)
             app.command("typeText", text="!")
@@ -231,6 +233,7 @@ class WindowsEditorPasteReliabilityTests(unittest.TestCase):
             self.assertEqual(app.command("getText")["text"], "ABCDEF")
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
+            app.command("setWordWrap", enabled=False)
             app.command("setText", text="iiabcdef")
             app.command("setSelection", start=0, end=2)
             before_width = wait_for_width_index(app)
@@ -324,6 +327,14 @@ class WindowsEditorPasteReliabilityTests(unittest.TestCase):
             self.assertEqual(result["outcome"], "success")
             expected = before_paste + normalized_edit_text(payload)
             self.assertEqual(app.command("getText")["text"], expected)
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], before_paste)
+
+            # Redo a large paste after rewrapping, then undo it in the original view.
+            app.command("setWordWrap", enabled=False)
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], expected)
+            app.command("setWordWrap", enabled=True)
             app.command("undo")
             self.assertEqual(app.command("getText")["text"], before_paste)
 

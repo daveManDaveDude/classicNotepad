@@ -439,7 +439,8 @@ class WindowsSpellingWindowTests(unittest.TestCase):
 
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
             app.command("setFont", font="Consolas 11")
-            app.command("resizeEditorViewport", width=300, height=500)
+            dpi = app.command("getEditorWidthState")["editorWidth"]["windowDpi"]
+            app.command("resizeEditorViewport", width=round(300 * dpi / 96), height=round(500 * dpi / 96))
             app.command("setWordWrap", enabled=True)
             app.command("setText", text=source)
 

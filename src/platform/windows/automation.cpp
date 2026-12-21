@@ -958,29 +958,8 @@ DWORD ClampSelectionValue(long long value)
     return static_cast<DWORD>(std::min<long long>(value, static_cast<long long>(0x7fffffff)));
 }
 
-std::wstring SelectedText(const ClassicNotepadApp& app)
-{
-    const ClassicNotepadApp::AutomationSelection selection = app.AutomationGetSelection();
-    const ClassicNotepadApp::AutomationLargeFileState large = app.AutomationGetLargeFileState();
-    if (large.active) {
-        std::wstring text;
-        std::wstring error;
-        const std::uint64_t start = selection.start;
-        const std::uint64_t end = selection.end;
-        if (end >= start && app.AutomationGetLargeFileTextRange(start, end - start, text, error)) {
-            return text;
-        }
-        return {};
-    }
-    const std::wstring text = app.AutomationGetText();
-    const std::size_t start = std::min<std::size_t>(selection.start, text.size());
-    const std::size_t end = std::min<std::size_t>(selection.end, text.size());
-    return start < end ? text.substr(start, end - start) : std::wstring();
-}
-
 std::string HandleCommand(
     ClassicNotepadApp& app,
-    std::wstring& testClipboard,
     const JsonObject& request,
     bool& shouldClose)
 {
@@ -1277,7 +1256,7 @@ std::string HandleCommand(
         const auto endY = GetNumber(request, "endY");
         if (!startX.has_value() || !startY.has_value() || !endX.has_value() || !endY.has_value() ||
             !app.AutomationSendEditorDrag(static_cast<int>(*startX), static_cast<int>(*startY),
-                static_cast<int>(*endX), static_cast<int>(*endY))) {
+                static_cast<int>(*endX), static_cast<int>(*endY), GetBool(request, "shift", false))) {
             return BuildErrorResponse(id, L"Ordinary-editor drag input could not be delivered.");
         }
         ResponseWriter response(id, true);
@@ -1574,19 +1553,13 @@ std::string HandleCommand(
         return ResponseWriter(id, true).Finish();
     }
 
-    if (name == L"cut") {
-        testClipboard = SelectedText(app);
-        app.AutomationDeleteSelection();
-        return ResponseWriter(id, true).Finish();
-    }
-
-    if (name == L"copy") {
-        testClipboard = SelectedText(app);
+    if (name == L"cut" || name == L"copy") {
+        if (!app.AutomationCopyOrCut(name == L"cut", errorMessage)) return BuildErrorResponse(id, errorMessage);
         return ResponseWriter(id, true).Finish();
     }
 
     if (name == L"paste") {
-        app.AutomationInsertText(testClipboard);
+        app.AutomationPaste();
         return ResponseWriter(id, true).Finish();
     }
 
@@ -2208,7 +2181,6 @@ WindowsAutomationController::WindowsAutomationController(ClassicNotepadApp& app)
 int WindowsAutomationController::Run()
 {
     bool shouldClose = false;
-    std::wstring testClipboard;
     const auto processLine = [&](const std::string& line) {
         JsonObject request;
         std::string parseError;
@@ -2218,7 +2190,7 @@ int WindowsAutomationController::Run()
         if (!parser.ParseObject(request, parseError)) {
             response = BuildErrorResponse(0, Utf8ToWide(parseError));
         } else {
-            response = HandleCommand(app_, testClipboard, request, shouldClose);
+            response = HandleCommand(app_, request, shouldClose);
         }
 
         std::cout << response << '\n';

@@ -1,5 +1,3 @@
-import ctypes
-from ctypes import wintypes
 import os
 import tempfile
 import time
@@ -99,29 +97,8 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                             self.assertEqual(dialog["initialLine"], "2")
 
     def test_native_mouse_selection_preserves_shift_anchor_and_modal_caret(self):
-        user32 = ctypes.windll.user32
-        enum_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.EnumWindows.argtypes = (enum_type, wintypes.LPARAM)
-        user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-        user32.GetDlgItem.argtypes = (wintypes.HWND, ctypes.c_int)
-        user32.GetDlgItem.restype = wintypes.HWND
-        user32.SendMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        user32.SendMessageW.restype = ctypes.c_ssize_t
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
             app.command("setText", text="a\r\nb\r\nc")
-            editors = []
-            @enum_type
-            def find_editor(window, _):
-                process = wintypes.DWORD()
-                user32.GetWindowThreadProcessId(window, ctypes.byref(process))
-                if process.value == app._process.pid:
-                    editor = user32.GetDlgItem(window, 1001)
-                    if editor:
-                        editors.append(editor)
-                return True
-            user32.EnumWindows(find_editor, 0)
-            self.assertEqual(len(editors), 1)
-            editor = editors[0]
             # Initial anchor/active, down/up offsets, Shift, expected bounds and active line.
             cases = (
                 (0, 3, 6, 6, True, 0, 6, 3),
@@ -139,13 +116,10 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                     app.command("setSelection", start=anchor, end=active)
                     points = [app.command("getVisibleTextPositionPoint", position=position)
                         for position in (down, up)]
-                    packed = [(point["x"] & 0xffff) | ((point["y"] & 0xffff) << 16)
-                        for point in points]
-                    modifiers = 4 if shift else 0  # MK_SHIFT
-                    user32.SendMessageW(editor, 0x201, 1 | modifiers, packed[0])
-                    if down != up:
-                        user32.SendMessageW(editor, 0x200, 1 | modifiers, packed[1])
-                    user32.SendMessageW(editor, 0x202, modifiers, packed[1])
+                    # Send client pixels from inside the editor process so Windows
+                    # does not rescale the coordinates to the test runner's DPI.
+                    app.command("dragEditor", startX=points[0]["x"], startY=points[0]["y"],
+                                endX=points[1]["x"], endY=points[1]["y"], shift=shift)
                     self.assertEqual(app.command("getSelection")["selection"], {"start": start, "end": end})
                     self.assertIn(f"Ln {line}, Col 1", app.command("getStatusText")["statusText"])
                     def snapshot():
@@ -208,7 +182,6 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                 path = Path(temp_root) / "replacement.txt"
                 path.write_text("replacement text", encoding="utf-8")
                 with ClassicNotepadDriver(automation_binary(), "windows") as app:
-                    app.command("setWordWrap", enabled=False)
                     app.command("setText", text="a\r\nb\r\nc")
                     app.command("setSelection", start=7, end=7)
                     app.command("typeText", text="!")
@@ -223,7 +196,7 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                     for operation in ("wrap", "open"):
                         with self.subTest(operation=operation):
                             if operation == "wrap":
-                                app.command("setWordWrap", enabled=True)
+                                app.command("setWordWrap", enabled=not before["getWordWrap"]["enabled"])
                             else:
                                 self.assertFalse(app.try_command("openFile", path=str(path)).get("ok", False))
                             # Responses carry request IDs, so compare their payloads.

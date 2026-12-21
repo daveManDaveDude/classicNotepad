@@ -278,6 +278,36 @@ bool LargeDocument::Initialize(
     return true;
 }
 
+bool LargeDocument::AppendIndexedPieces(const std::vector<LargeFilePieceSummary>& pieces,
+    std::uint64_t fileSize, std::uint64_t& nextByte, std::uint64_t& nextCharacter,
+    std::wstring& errorMessage)
+{
+    std::vector<LargeDocumentOriginalPiece> descriptors;
+    descriptors.reserve(pieces.size());
+    auto byte = nextByte;
+    auto character = nextCharacter;
+    for (const auto& piece : pieces) {
+        if (piece.byteOffset != byte || piece.characterOffset != character ||
+            piece.byteLength == 0 || piece.characterLength == 0 ||
+            piece.byteLength > kLargeFileOriginalPieceMaximumBytes ||
+            piece.characterLength > kLargeFileOriginalPieceMaximumCharacters ||
+            byte > fileSize || piece.byteLength > fileSize - byte ||
+            AddWouldOverflow(character, piece.characterLength)) {
+            errorMessage = L"The large-file index is not contiguous or has invalid totals.";
+            return false;
+        }
+        descriptors.push_back({byte, piece.byteLength, piece.characterLength,
+            piece.logicalLineBreaks, piece.firstCharacter, piece.lastCharacter, true,
+            piece.widthSummary, piece.widthSummaryKnown, piece.displayedCharacterCount, true});
+        byte += piece.byteLength;
+        character += piece.characterLength;
+    }
+    if (!descriptors.empty() && !AppendOriginalPieces(descriptors, errorMessage)) return false;
+    nextByte = byte;
+    nextCharacter = character;
+    return true;
+}
+
 bool LargeDocument::AppendOriginalPieces(
     const std::vector<LargeDocumentOriginalPiece>& originalPieces,
     std::wstring& errorMessage)
@@ -653,6 +683,13 @@ bool LargeDocument::OriginalCharacterToByte(
         return true;
     }
 
+    // A validated UTF-8 source has one byte per UTF-16 unit only when
+    // every character is ASCII. This is common in logs and coordinate data.
+    if (piece.source->byteLength == piece.source->characters) {
+        byteOffset = piece.source->byteOffset + target;
+        return true;
+    }
+
     std::lock_guard<std::mutex> checkpointLock(piece.source->mutex);
     if (piece.source->checkpoints.empty()) {
         errorMessage = L"The original piece has no source checkpoint data.";
@@ -908,7 +945,14 @@ bool LargeDocument::DecodeOriginal(
     std::uint8_t low = 0;
     bool hasLow = false;
     while (cursor < end && emitted < maxCharacters) {
-        const std::size_t requested = static_cast<std::size_t>(std::min<std::uint64_t>(kReadChunkBytes, end - cursor));
+        // Avoid mapping 64 KiB for a one-character caret or word-boundary
+        // query. UTF-8 needs at most three bytes per unit plus one extra
+        // when the requested range ends inside a supplementary scalar.
+        const auto units = std::min<std::uint64_t>(maxCharacters - emitted, kReadChunkBytes);
+        const auto limit = encoding_ == LargeFileEncoding::Utf16Le ? 2 * units :
+            (piece.source->byteLength == piece.source->characters ? units : 3 * units + 1);
+        const auto requested = static_cast<std::size_t>(std::min<std::uint64_t>(
+            kReadChunkBytes, std::min(end - cursor, limit)));
         if (!reader_(cursor, requested, bytes) || bytes.size() != requested) { errorMessage = L"The mapped source could not be read."; return false; }
         for (std::size_t index = 0; index < bytes.size() && emitted < maxCharacters; ++index) {
             if (encoding_ == LargeFileEncoding::Utf16Le) {
@@ -1522,77 +1566,69 @@ bool LargeDocument::Find(
 {
     errorMessage.clear(); match = {};
     if (needle.empty() || start > CharacterCount()) { errorMessage = L"The search text is invalid."; return false; }
-    const std::uint64_t total = CharacterCount();
-    LargeDocumentMatch last{};
-    bool found = false;
-    const std::uint64_t begin = forward ? start : 0U;
-    const auto equalUnit = [matchCase](wchar_t left, wchar_t right) {
-        return SearchCodeUnitsEqual(left, right, matchCase);
+    const auto total = CharacterCount();
+    const auto cancelled = [&] {
+        if (!shouldCancel || !shouldCancel()) return false;
+        errorMessage = L"The operation was cancelled.";
+        return true;
     };
-    std::vector<std::size_t> prefix(needle.size(), 0U);
-    for (std::size_t index = 1U, matchedPrefix = 0U; index < needle.size(); ++index) {
-        while (matchedPrefix != 0U && !equalUnit(needle[index], needle[matchedPrefix])) {
-            matchedPrefix = prefix[matchedPrefix - 1U];
-        }
-        if (equalUnit(needle[index], needle[matchedPrefix])) ++matchedPrefix;
-        prefix[index] = matchedPrefix;
+    if (cancelled() || needle.size() > (forward ? total - start : start)) return false;
+    const auto unit = [&](std::size_t i) { return needle[forward ? i : needle.size() - i - 1]; };
+    const auto equal = [matchCase](wchar_t a, wchar_t b) { return SearchCodeUnitsEqual(a, b, matchCase); };
+
+    // Run the same prefix matcher in either direction. The matched prefix
+    // carries across chunk and piece boundaries, including surrogate pairs.
+    std::vector<std::size_t> prefix(needle.size(), 0);
+    for (std::size_t i = 1, length = 0; i < needle.size(); ++i) {
+        while (length && !equal(unit(i), unit(length))) length = prefix[length - 1];
+        if (equal(unit(i), unit(length))) ++length;
+        prefix[i] = length;
     }
-    std::uint64_t streamed = 0;
     std::size_t matched = 0;
-    const bool completed = StreamText([&](const std::wstring& chunk) {
-        for (wchar_t character : chunk) {
-            while (matched != 0U && !equalUnit(character, needle[matched])) matched = prefix[matched - 1U];
-            if (equalUnit(character, needle[matched])) ++matched;
-            ++streamed;
-            if (matched != needle.size()) continue;
-            const std::uint64_t candidate = streamed - static_cast<std::uint64_t>(needle.size());
-            const bool inDirection = forward ? candidate >= begin : streamed <= start;
-            // Most search terms can only match at scalar boundaries based on
-            // their own endpoints. Read adjacent source units only when the
-            // term begins with a low surrogate or ends with a high surrogate;
-            // this keeps ordinary ASCII scans from adding source reads that
-            // change cancellation and read-failure behavior.
-            const wchar_t firstNeedleUnit = needle.front();
-            const wchar_t lastNeedleUnit = needle.back();
-            const bool startsWithLowSurrogate = firstNeedleUnit >= 0xDC00 && firstNeedleUnit <= 0xDFFF;
-            const bool endsWithHighSurrogate = lastNeedleUnit >= 0xD800 && lastNeedleUnit <= 0xDBFF;
-            bool scalarSafe = candidate + needle.size() <= total;
-            if (inDirection && scalarSafe && startsWithLowSurrogate && candidate != 0U) {
-                scalarSafe = IsCharacterBoundary(candidate, errorMessage);
-            }
-            if (inDirection && scalarSafe && endsWithHighSurrogate && candidate + needle.size() < total) {
-                scalarSafe = IsCharacterBoundary(candidate + static_cast<std::uint64_t>(needle.size()), errorMessage);
-            }
-            if (!errorMessage.empty()) return false;
-            if (inDirection && scalarSafe &&
-                (!wholeWord || MatchWholeWord(candidate, static_cast<std::uint64_t>(needle.size()), errorMessage))) {
-                if (forward) {
-                    match = {candidate, static_cast<std::uint64_t>(needle.size())};
-                    found = true;
-                    return false;
-                }
-                last = {candidate, static_cast<std::uint64_t>(needle.size())};
-                found = true;
-            }
-            if (!errorMessage.empty()) return false;
-            matched = prefix[matched - 1U];
-        }
-        if (onProgress) onProgress(streamed);
-        return !(shouldCancel && shouldCancel());
-    }, shouldCancel, errorMessage);
-    if (!completed) {
-        if (!errorMessage.empty()) return false;
-        if (shouldCancel && shouldCancel()) {
-            errorMessage = L"The operation was cancelled.";
+    std::wstring chunk;
+    auto cursor = start;
+    while (forward ? cursor < total : cursor > 0) {
+        const auto size = std::min(kReadChunkCharacters, forward ? total - cursor : cursor);
+        const auto base = forward ? cursor : cursor - size;
+        if (cancelled() || !ReadRange(base, size, chunk, errorMessage) || cancelled()) return false;
+        if (chunk.size() != size) {
+            errorMessage = L"The mapped source could not be read.";
             return false;
         }
-        // Forward search deliberately stops the stream as soon as its first
-        // match is found. Backward search never stops intentionally: an
-        // incomplete scan cannot establish that its last candidate is final.
-        if (forward && found) return true;
-        return false;
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+            const auto index = forward ? i : chunk.size() - 1 - i;
+            const wchar_t ch = chunk[index];
+            while (matched && !equal(ch, unit(matched))) matched = prefix[matched - 1];
+            if (!equal(ch, unit(matched))) continue;
+            if (++matched < needle.size()) continue;
+
+            const auto first = forward ? base + index + 1 - needle.size() : base + index;
+            const auto end = first + needle.size();
+            matched = prefix[matched - 1];
+            if ((IsLowSurrogate(needle.front()) && !IsCharacterBoundary(first, errorMessage)) ||
+                (IsHighSurrogate(needle.back()) && !IsCharacterBoundary(end, errorMessage))) {
+                if (!errorMessage.empty()) return false;
+                continue;
+            }
+            if (wholeWord) {
+                // Most checks can use the decoded block directly. Only a
+                // match touching a block edge needs another document read.
+                if (first > base && end < base + size) {
+                    if ((IsWordCharacter(chunk[first - base]) && IsWordCharacter(chunk[first - base - 1])) ||
+                        (IsWordCharacter(chunk[end - base - 1]) && IsWordCharacter(chunk[end - base]))) continue;
+                } else if (!MatchWholeWord(first, end - first, errorMessage)) {
+                    if (!errorMessage.empty()) return false;
+                    continue;
+                }
+            }
+            if (cancelled()) return false;
+            match = {first, end - first};
+            return true;
+        }
+        cursor = forward ? base + size : base;
+        if (onProgress) onProgress(forward ? cursor - start : start - cursor);
     }
-    if (found) { match = last; return true; }
+    cancelled();
     return false;
 }
 

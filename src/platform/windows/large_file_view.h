@@ -1,6 +1,7 @@
 #pragma once
 
 #include "large_file_index.h"
+#include "large_file_wrap.h"
 #include "large_document.h"
 #include "encoding.h"
 #include "line_endings.h"
@@ -124,8 +125,9 @@ public:
         std::uint64_t sessionId = 1U);
     bool WaitForCompleteIndex(std::wstring& errorMessage);
     HWND Window() const;
-    void SetBounds(const RECT& bounds);
-    bool SetViewportSizeForTesting(int width, int height);
+    const SCROLLINFO& ScrollInfo(bool vertical) const { return vertical ? verticalScroll_ : horizontalScroll_; }
+    void ScrollVertical(int command, int trackPosition);
+    void ScrollHorizontal(int command, int trackPosition);
     void SetTheme(HFONT font, bool darkMode);
     void SetWordWrap(bool enabled);
     bool WordWrap() const;
@@ -144,6 +146,7 @@ public:
         std::function<bool(POINT, const classic_notepad::SpellingContextTarget&)> handler);
     void Focus(int allocationFailureForTesting = 0);
     void SelectAll();
+    bool GetSelectedText(std::wstring& text, std::wstring& errorMessage) const;
     bool CopySelection(std::wstring& errorMessage);
     bool CutSelection(std::wstring& errorMessage);
     bool PasteText(const std::wstring& text, std::wstring& errorMessage);
@@ -245,8 +248,6 @@ private:
         classic_notepad::LineEndingStyle lineEnding,
         std::wstring& errorMessage);
     bool CopyBytes(std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>& bytes) const;
-    bool GetLineBounds(std::uint64_t zeroBasedLine, std::uint64_t& start, std::uint64_t& end, bool& knownEnd) const;
-    bool ReadLine(std::uint64_t zeroBasedLine, std::wstring& text, bool& available) const;
     void Paint(HDC deviceContext, const RECT& invalidRect);
     bool ReadEditedLine(
         std::uint64_t zeroBasedLine,
@@ -257,8 +258,7 @@ private:
     struct CachedViewportRow {
         std::uint64_t line = 0;
         std::uint64_t start = 0;
-        std::uint64_t contentEnd = 0;
-        std::uint64_t nextLineStart = 0;
+        bool continues = false;
         std::uint64_t segmentStart = 0;
         std::uint64_t segmentEnd = 0;
         std::uint64_t logicalAnchor = 0;
@@ -270,7 +270,7 @@ private:
         int drawOriginX = 4;
         bool available = false;
     };
-    void RebuildViewportCache(std::uint64_t rowCount);
+    void RebuildViewportCache(std::uint64_t rowCount, int moveRows = 0);
     void RefreshCachedViewportLine(
         std::uint64_t line,
         std::uint64_t removedCharacters,
@@ -284,11 +284,14 @@ private:
     bool HitTest(POINT point, std::uint64_t& position, int* visualX = nullptr,
         bool characterAtPoint = false);
     bool FindCachedRowForPosition(std::uint64_t position, std::size_t& rowIndex) const;
-    void MoveCaret(std::uint64_t position, bool extendSelection, bool preservePreferredX = false);
+    void MoveCaret(std::uint64_t position, bool extendSelection, bool preservePreferredX = false,
+        bool trailing = false);
     void MoveHorizontal(bool right, bool byWord, bool extendSelection);
     void MoveVertical(int lines, bool extendSelection);
     void MoveLineEdge(bool end, bool control, bool extendSelection);
-    void EnsureCaretVisible();
+    void EnsureCaretVisible() { EnsurePositionVisible(caretPosition_); }
+    void EnsurePositionVisible(std::uint64_t position);
+    bool CaretInViewport() const;
     void ScrollCaretPage(int direction, bool extendSelection);
     void BeginMouseSelection(POINT point, bool extendSelection);
     void UpdateMouseSelection(POINT point);
@@ -297,14 +300,12 @@ private:
     void ShowInputError(const std::wstring& errorMessage) const;
     void StopOperation();
     void RefreshScrollBars();
-    void ScrollVertical(int command, int trackPosition);
-    void ScrollHorizontal(int command, int trackPosition);
+    void ScrollWrapped(std::uint64_t anchor, int moveRows);
     void SetTopLine(std::uint64_t line);
     std::uint64_t VisibleLineCount() const;
     std::uint64_t EstimatedTotalLines() const;
     std::uint64_t IndexedLineCount() const;
     std::uint64_t PositionToLine(int position) const;
-    int LineToPosition(std::uint64_t line) const;
     std::wstring IndexingMessage() const;
     static bool RegisterClass(HINSTANCE instance);
 
@@ -319,11 +320,16 @@ private:
     DWORD allocationGranularity_ = 65536;
     HFONT font_ = nullptr;
     bool darkMode_ = false;
+    SCROLLINFO verticalScroll_{};
+    SCROLLINFO horizontalScroll_{};
     bool allSelected_ = false;
     int horizontalOffset_ = 0;
     int horizontalMaximumOffset_ = 0;
     std::uint64_t topLine_ = 0;
-    std::uint64_t topWrapOffset_ = 0;
+    classic_notepad::LargeFileWrap wrapped_;
+    std::uint64_t topWrapPosition_ = 0;
+    int wheelRemainder_ = 0;
+    int horizontalWheelRemainder_ = 0;
     bool wordWrap_ = false;
     classic_notepad::SpellingAnnotationBatch spellingBatch_;
     std::function<bool(POINT, const classic_notepad::SpellingContextTarget&)> contextMenuHandler_;
@@ -333,9 +339,6 @@ private:
     std::uint64_t appendedLineBreaks_ = 0;
 
     classic_notepad::LargeFileEncoding encoding_ = classic_notepad::LargeFileEncoding::Utf8;
-    mutable std::mutex lineMutex_;
-    std::vector<std::uint64_t> lineOffsets_;
-    std::vector<std::uint64_t> lineCharacterOffsets_;
     std::unique_ptr<classic_notepad::LargeDocument> document_;
     classic_notepad::LargeDocumentByteReader sourceReader_;
     mutable std::mutex documentMutex_;
@@ -351,6 +354,7 @@ private:
     bool caretCreated_ = false;
     bool mouseSelecting_ = false;
     bool preferredXValid_ = false;
+    bool trailingCaret_ = false; // End may sit on the left side of a soft break.
     bool overwriteMode_ = false;
     wchar_t pendingHighSurrogate_ = 0;
     bool syntheticShift_ = false;
@@ -367,7 +371,7 @@ private:
     std::uint64_t viewportCacheLayoutRevision_ = 0;
     std::uint64_t layoutRevision_ = 1;
     std::uint64_t sessionId_ = 1;
-    std::uint64_t viewportCacheTopWrapOffset_ = 0;
+    std::uint64_t viewportCacheTopWrapPosition_ = 0;
     int viewportCacheHorizontalOffset_ = 0;
     int viewportCacheHorizontalMaximumOffset_ = 0;
     LONG viewportCacheWidth_ = 0;

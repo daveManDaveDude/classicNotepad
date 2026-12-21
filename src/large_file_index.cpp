@@ -62,37 +62,30 @@ bool LargeFilePieceBuilder::Consume(
             valid_ = false;
             return false;
         }
-        // A run of printable ASCII has a constant width for every tab
-        // residue. Consume it as a span instead of updating eight counters
-        // per byte on long lines. The first scalar above handles pending CR,
-        // scalar validation, and the start of each new piece.
-        if (encoding_ != LargeFileEncoding::Utf8 || bytes[index] < 0x20U ||
-            bytes[index] > 0x7EU || !pieceHasCharacters_) continue;
-        const auto limit = std::min<std::uint64_t>({size - index - 1U,
-            maximumPieceBytes_ - pieceByteLength_, maximumPieceCharacters_ - pieceCharacterLength_});
-        std::size_t count = 0;
-        while (count < limit && bytes[index + count + 1U] >= 0x20U &&
-            bytes[index + count + 1U] <= 0x7EU) ++count;
-        if (count == 0U) continue;
-        index += count;
-        piecePreviousCodeUnit_ = pieceLastCharacter_ = bytes[index];
-        pieceByteLength_ += count;
-        pieceCharacterLength_ += count;
-        pieceDisplayedCharacterCount_ += count;
-        characterCount_ += count;
-        safeOffset_ += count;
-        auto& width = pieceWidthSummary_;
-        if (pieceWidthPrefixOpen_) {
-            for (std::size_t i = 0; i < width.prefixColumns.size(); ++i) {
-                width.prefixColumns[i] += count;
-                width.prefixResidues[i] = static_cast<std::uint8_t>((width.prefixResidues[i] + count) % 8U);
+        // The first printable byte has already settled any pending CR and
+        // started this piece. Count a run of ordinary UTF-8 ASCII columns
+        // together, stopping before controls, multibyte text or a piece edge.
+        if (encoding_ == LargeFileEncoding::Utf8 && bytes[index] >= 0x20 && bytes[index] < 0x7f &&
+            pieceByteLength_ != 0) {
+            const auto room = std::min(maximumPieceBytes_ - pieceByteLength_,
+                                       maximumPieceCharacters_ - pieceCharacterLength_);
+            const auto end = index + std::min<std::size_t>(size - index - 1, static_cast<std::size_t>(room));
+            const auto first = index;
+            while (index < end && bytes[index + 1] >= 0x20 && bytes[index + 1] < 0x7f) ++index;
+            const auto extra = index - first;
+            if (!extra) continue;
+            pieceByteLength_ += extra;
+            pieceCharacterLength_ += extra;
+            pieceDisplayedCharacterCount_ += extra;
+            characterCount_ += extra;
+            safeOffset_ += extra;
+            pieceLastCharacter_ = piecePreviousCodeUnit_ = bytes[index];
+            AppendLargeTextWidthRun(pieceWidthSummary_, pieceWidthPrefixOpen_, extra);
+            if (extra == room && !FlushPiece(completedPieces)) {
+                valid_ = false;
+                return false;
             }
         }
-        width.suffixColumns += count;
-        width.suffixResidue = static_cast<std::uint8_t>(width.suffixColumns % 8U);
-        width.maximumLineColumns = std::max(width.maximumLineColumns, width.suffixColumns);
-        if ((pieceByteLength_ == maximumPieceBytes_ || pieceCharacterLength_ == maximumPieceCharacters_) &&
-            !FlushPiece(completedPieces)) return false;
     }
     nextOffset_ = fileOffset + static_cast<std::uint64_t>(size);
     return true;
@@ -235,6 +228,8 @@ LineEndingAnalysis LargeFilePieceBuilder::LineEndings() const
 
 void LargeFilePieceBuilder::FeedCodeUnit(wchar_t character)
 {
+    // File-wide counts span both piece and input chunk boundaries. Count a
+    // CR immediately, then reclassify it if the next unit completes CRLF.
     if (character == L'\r') {
         ++crCount_;
     } else if (character == L'\n') {

@@ -30,6 +30,12 @@ project(ClassicNotepad
     LANGUAGES CXX
 )
 
+# Keep the Windows release self-contained. Respect an explicit toolchain
+# override and leave the normal Visual Studio debug runtime in place.
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
+endif()
+
 configure_file(
     src/app_version.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/generated/app_version.h"
@@ -59,6 +65,8 @@ set(CLASSIC_NOTEPAD_SHARED_CORE_SOURCES
     src/large_file_index.h
     src/large_document.cpp
     src/large_document.h
+    src/large_file_wrap.cpp
+    src/large_file_wrap.h
     src/spelling.cpp
     src/spelling.h
     src/spell_text_utils.cpp
@@ -101,6 +109,12 @@ elseif(APPLE)
     list(APPEND CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
         src/platform/macos/mac_file_io.cpp
         src/platform/macos/mac_file_io.h
+    )
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(CLASSIC_NOTEPAD_CORE_PLATFORM_SOURCES
+        src/platform/portable/ansi_encoding_portable.cpp
+        src/platform/linux/atomic_save.h
+        src/platform/linux/file_io_linux.cpp
     )
 endif()
 
@@ -148,6 +162,9 @@ if(WIN32)
         src/platform/windows/resources.rc
         src/platform/windows/win32_platform.h
     )
+
+    # Win32 fonts and control dimensions use the desktop's system DPI.
+    set_property(TARGET ClassicNotepad PROPERTY VS_DPI_AWARE ON)
 
     target_include_directories(ClassicNotepad PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -225,9 +242,11 @@ if(UNIX AND NOT APPLE)
             "${CMAKE_CURRENT_BINARY_DIR}/generated"
         )
 
-        target_compile_definitions(ClassicNotepadGtk PRIVATE
-            "CLASSIC_NOTEPAD_ICON_PATH=\"${CLASSIC_NOTEPAD_APP_ICON_PNG}\""
-        )
+        # Keep the About icon available when the binary is moved out of the checkout.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CLASSIC_NOTEPAD_APP_ICON_PNG}")
+        file(READ "${CLASSIC_NOTEPAD_APP_ICON_PNG}" icon_hex HEX)
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," icon_bytes "${icon_hex}")
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/app_icon.inc" CONTENT "${icon_bytes}\n")
 
         target_link_libraries(ClassicNotepadGtk PRIVATE
             ClassicNotepadCore
@@ -430,6 +449,13 @@ if(MSVC)
 endif()
 
 add_test(NAME LargeTextSummaryTests COMMAND $<TARGET_FILE:LargeTextSummaryTests>)
+
+add_executable(LargeFileWrapTests tests/large_file_wrap_tests.cpp)
+target_link_libraries(LargeFileWrapTests PRIVATE ClassicNotepadCore)
+if(MSVC)
+    target_compile_options(LargeFileWrapTests PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME LargeFileWrapTests COMMAND $<TARGET_FILE:LargeFileWrapTests>)
 
 add_executable(InsertedTextValidationTests
     tests/inserted_text_validation_tests.cpp

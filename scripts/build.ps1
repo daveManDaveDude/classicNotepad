@@ -1,13 +1,14 @@
 param(
     [ValidateSet("Debug", "Release", "RelWithDebInfo", "MinSizeRel")]
     [string]$Configuration = "Debug",
-    [switch]$SkipVersionIncrement
+    [switch]$SkipVersionIncrement,
+    [string]$BuildDirectory = (Join-Path $PSScriptRoot "..\build")
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BuildDir = Join-Path $RepoRoot "build"
+$BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
 $VersionFile = Join-Path $RepoRoot "VERSION"
 
 function Get-ClassicNotepadVersion {
@@ -126,68 +127,6 @@ function Get-CMakeCacheValue {
     return $null
 }
 
-function Assert-SafeBuildDirectory {
-    $repoRootFull = Normalize-PathForComparison $RepoRoot
-    $buildDirFull = Normalize-PathForComparison $BuildDir
-    $repoRootWithSeparator = $repoRootFull + [System.IO.Path]::DirectorySeparatorChar
-
-    if ($buildDirFull -eq $repoRootFull -or
-        !$buildDirFull.StartsWith($repoRootWithSeparator, [System.StringComparison]::OrdinalIgnoreCase) -or
-        (Split-Path -Leaf $buildDirFull) -ne "build") {
-        throw "Refusing to remove unsafe build directory: $BuildDir"
-    }
-}
-
-function Remove-DirectoryTreeWithRetry {
-    param([string]$Path)
-
-    $lastError = $null
-
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        if (!(Test-Path -LiteralPath $Path)) {
-            return
-        }
-
-        try {
-            $items = Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
-            foreach ($item in $items) {
-                try {
-                    $item.Attributes = [System.IO.FileAttributes]::Normal
-                } catch {
-                    # Best effort only; Remove-Item may still succeed.
-                }
-            }
-
-            try {
-                $root = Get-Item -LiteralPath $Path -Force
-                $root.Attributes = [System.IO.FileAttributes]::Normal
-            } catch {
-                # Best effort only; Remove-Item may still succeed.
-            }
-
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-            return
-        } catch {
-            $lastError = $_
-            Start-Sleep -Milliseconds (250 * $attempt)
-        }
-    }
-
-    throw $lastError
-}
-
-function Reset-CMakeBuildDirectory {
-    param([string]$Reason)
-
-    Assert-SafeBuildDirectory
-
-    if (Test-Path $BuildDir) {
-        Write-Host "Removing stale CMake build directory: $Reason"
-        Remove-DirectoryTreeWithRetry -Path $BuildDir
-        Write-Host "Removed: $BuildDir"
-    }
-}
-
 function Get-CMakePath {
     $pathCommand = Get-Command cmake -ErrorAction SilentlyContinue
     if ($pathCommand) {
@@ -225,34 +164,42 @@ Install Visual Studio Build Tools with the "Desktop development with C++" worklo
 }
 
 function Get-VisualStudioGenerator {
-    param([string]$CMakePath)
+    param([string]$CMakePath, [string]$Preferred)
 
-    $helpText = & $CMakePath --help
-    $knownGenerators = @(
-        "Visual Studio 17 2022",
-        "Visual Studio 16 2019"
-    )
-
-    foreach ($generator in $knownGenerators) {
-        if ($helpText -match [regex]::Escape($generator)) {
-            return $generator
+    $helpText = (& $CMakePath --help) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0) { throw "Could not list CMake generators." }
+    $known = @("Visual Studio 18 2026", "Visual Studio 17 2022", "Visual Studio 16 2019")
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $installed = @()
+    if (Test-Path -LiteralPath $vswhere) {
+        $installed = @(& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion |
+            ForEach-Object { ([version]$_).Major })
+        if ($LASTEXITCODE -ne 0 -or $installed.Count -eq 0) {
+            throw "Visual Studio C++ x64 tools were not found."
         }
     }
 
-    throw @"
-No supported Visual Studio CMake generator was found.
-
-Install Visual Studio Build Tools 2022 or 2019 with the "Desktop development with C++" workload.
-"@
+    # CMake advertises generators for versions which may not be installed.
+    # Prefer an existing compatible cache even when a newer VS is available.
+    foreach ($generator in (@($Preferred) + $known)) {
+        if ($generator -notin $known -or !$helpText.Contains($generator)) { continue }
+        $major = [int]($generator.Split(" ")[2])
+        if (!$installed.Count -or $major -in $installed) { return $generator }
+    }
+    throw "No supported Visual Studio CMake generator was found. Check the C++ workload and CMake version."
 }
 
 Repair-DuplicateProcessEnvironmentNames
 
 $cmake = Get-CMakePath
-$generator = Get-VisualStudioGenerator -CMakePath $cmake
-
 $cacheFile = Join-Path $BuildDir "CMakeCache.txt"
-if (Test-Path $cacheFile) {
+$cachedGenerator = $null
+if (Test-Path -LiteralPath $cacheFile) {
+    $cachedGenerator = Get-CMakeCacheValue -CacheFile $cacheFile -Name "CMAKE_GENERATOR"
+}
+$generator = Get-VisualStudioGenerator -CMakePath $cmake -Preferred $cachedGenerator
+
+if (Test-Path -LiteralPath $cacheFile) {
     $cacheProblems = New-Object System.Collections.ArrayList
 
     $cachedSourceDir = Get-CMakeCacheValue -CacheFile $cacheFile -Name "CMAKE_HOME_DIRECTORY"
@@ -267,8 +214,6 @@ if (Test-Path $cacheFile) {
         [void]$cacheProblems.Add("build directory was '$cachedBuildDir'")
     }
 
-    $cachedGenerator = Get-CMakeCacheValue -CacheFile $cacheFile -Name "CMAKE_GENERATOR"
-
     if ($cachedGenerator -and $cachedGenerator -ne $generator) {
         [void]$cacheProblems.Add("generator was '$cachedGenerator'")
     }
@@ -279,7 +224,7 @@ if (Test-Path $cacheFile) {
     }
 
     if ($cacheProblems.Count -gt 0) {
-        Reset-CMakeBuildDirectory -Reason ($cacheProblems -join "; ")
+        throw "CMake cache mismatch ($($cacheProblems -join ', ')). The folder was left intact. Choose another -BuildDirectory."
     }
 }
 

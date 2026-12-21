@@ -44,6 +44,19 @@ void AppendLargeTextWidthCharacter(
     summary.maximumLineColumns = std::max(summary.maximumLineColumns, summary.suffixColumns);
 }
 
+void AppendLargeTextWidthRun(LargeFileWidthSummary& summary, bool prefixOpen, std::uint64_t count) noexcept
+{
+    if (prefixOpen) {
+        for (std::size_t i = 0; i < summary.prefixColumns.size(); ++i) {
+            summary.prefixColumns[i] = SaturatingWidthAdd(summary.prefixColumns[i], count);
+            summary.prefixResidues[i] = static_cast<std::uint8_t>((summary.prefixResidues[i] + count) % 8U);
+        }
+    }
+    summary.suffixColumns = SaturatingWidthAdd(summary.suffixColumns, count);
+    summary.suffixResidue = static_cast<std::uint8_t>((summary.suffixResidue + count) % 8U);
+    summary.maximumLineColumns = std::max(summary.maximumLineColumns, summary.suffixColumns);
+}
+
 LargeFileWidthSummary CombineLargeTextWidthSummaries(
     const LargeFileWidthSummary& left,
     const LargeFileWidthSummary& right) noexcept

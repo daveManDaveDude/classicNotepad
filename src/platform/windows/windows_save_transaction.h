@@ -53,6 +53,7 @@ std::wstring FormatWindowsSaveError(
     const std::wstring& action);
 
 const wchar_t* SaveFailureStageName(SaveFailureStage stage);
+void EnableWindowsSaveFaultsForTesting();
 bool WindowsSaveFaultRequested(const wchar_t* stage);
 
 } // namespace classic_notepad

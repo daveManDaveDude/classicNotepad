@@ -1,278 +1,83 @@
-# macOS Large-Document Testing And Parity Handoff
+# Classic Notepad 1.3.2 on macOS
 
-> This handoff describes the original starting point for the Mac port. The AppKit editor now supports mapped documents. See the [current macOS behavior and test commands](../README.md#macos-appkit-target) before using the scenarios below.
+## Handover for the Mac session
 
-Copy this document into a Codex session running on the target Mac, or tell Codex to read this file and carry out the task autonomously.
+Bring the AppKit editor up to date with the Windows and Linux wrapping and long-line improvements. Keep the single-document window, simple menus and native Mac shortcuts. The most important case is a 150 MiB file with just four lines of coordinates. You should be able to read, scroll and edit anywhere in the first line.
 
-## Objective
+The USB stick labelled `WIN11` contains the tested Windows and Linux builds in `ClassicNotepad-1.3.2`. The links below work from the repo copy of this note in `docs/`. The last section covers how to combine those builds with the new Mac package for a single GitHub release.
 
-Build and test Classic Notepad on macOS until large files use a genuinely responsive, editable AppKit surface with the same shared large-document core used by the Windows and Linux implementations.
+Start from the latest `origin/main`. Check for local work before updating your Mac checkout. A checkout containing this merge has both the AppKit work in `0226691` and the Windows/Linux work through `6cac104`. Both checks below should exit successfully.
 
-Do not stop after a successful build, shared-core tests, or JSON automation. Verify the visible Release application using real mouse and keyboard input, including Save As into a deliberately selected directory.
-
-The current repository snapshot has mapped large-document implementations for Windows and GTK Linux, but `src/platform/macos/mac_app.mm` still loads ordinary documents through `Document::Load` and displays them in an `NSTextView`. Assume that macOS large-document UI integration may still need to be implemented. Do not claim macOS large-file support merely because the portable piece-tree tests pass.
-
-## Repository Safety
-
-Before editing:
-
-1. Read every `AGENTS.md` in the repository.
-2. Read:
-   - `README.md`
-   - `docs/README.md`
-   - `docs/MACOS_BUILD_PLAN.md`
-   - `docs/PERFORMANCE_SECURITY_REVIEW.md`
-   - `CMakeLists.txt`
-   - `scripts/build-macos.sh`
-   - `scripts/test-macos.sh`
-   - `src/large_document.*`
-   - `src/large_file_index.*`
-   - `src/platform/macos/mac_app.*`
-   - `src/platform/macos/mac_automation.*`
-   - `src/platform/macos/mac_spelling.*`
-   - `src/platform/windows/large_file_view.*`
-   - `src/platform/linux/gtk_large_file_view.*`
-   - `tests/text_conversion_tests.cpp`
-   - `tests/automation/test_large_file_mode.py`
-   - the complete shared automation suite
-3. Inspect `git status`, `git diff`, and all untracked files.
-4. Preserve existing Windows, Linux, and shared-core work. Do not use destructive Git commands.
-5. Do not edit generated files under any build directory.
-6. Keep large fixtures, saved copies, hashes, screenshots, logs, and performance output outside source control and remove test-generated files in a cleanup/finally path.
-
-## macOS Architecture Target
-
-Ordinary files should continue using the existing `NSTextView`. Files at or above the existing 48 MiB large-mode threshold should use an AppKit large-document view backed by the shared `LargeDocument` and `LargeFileLineScanner` facilities.
-
-Retain:
-
-- Immutable 64-bit memory-mapped source storage.
-- The shared aggregate piece-tree document model.
-- Sparse source decoding/checkpoints.
-- Visible-region decoding and rendering.
-- Streaming encoding and sibling-temporary-file atomic save.
-- Bounded clipboard and viewport operations.
-
-Do not materialize a large file as one `NSString`, `std::wstring`, `NSData`, `NSMutableString`, `NSTextStorage`, or undo snapshot.
-
-The large AppKit view must provide:
-
-- First responder and focus behavior.
-- Visible caret and insertion point.
-- Mouse hit testing, click placement, drag selection, and autoscroll.
-- Arrow, Home/End-equivalent, Command+Up/Down, Page Up/Down, Option word movement, and Shift selection.
-- Typing, Enter, Tab, multiline paste, Delete, Forward Delete, Select All, Cut, Copy, Paste, and multiple Undo.
-- Context-menu edit commands and macOS spelling suggestions.
-- Visible spelling underlines using bounded visible-row checking.
-- Stable vertical and longest-line-based horizontal scrolling.
-- Font changes without document-sized relayout.
-- Dirty title, line/column/count/encoding status, Find, Replace, Replace All, and Go To.
-- Save and Save As to the exact `NSSavePanel` URL.
-- A wait/progress cursor while a foreground save is completing.
-- Safe handling when Save As is requested before background indexing finishes.
-
-Use AppKit APIs and repository code; do not introduce a web view, Rich Text dependency, or large third-party editor library.
-
-## Phase Gates
-
-Complete these in order. Do not proceed past a failing gate by weakening a test.
-
-### 1. Baseline
-
-Record:
-
-```bash
-uname -a
-sw_vers
-uname -m
-xcodebuild -version
-cmake --version
-python3 --version
-git status --short
+```sh
+git log -1 --oneline
+git merge-base --is-ancestor 0226691 HEAD
+git merge-base --is-ancestor 6cac104 HEAD
 ```
 
-Build and test the unchanged baseline:
+### What is already here
 
-```bash
-scripts/build-macos.sh --build-dir build-macos --configuration Debug
-scripts/test-macos.sh --build-dir build-macos --configuration Debug
-python3 tests/automation/run_automation_tests.py \
-  --binary build-macos/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac \
-  --platform macos
+- The Mac app already has `NSTextView` for ordinary notes and `MacLargeFileView` for large documents. Preserve the private file snapshot, validation before switching documents, cancellable operations, atomic saves, recovery copies, visible spelling and Unicode-safe editing. The Mac sources and [AppKit tests](../tests/macos_editor_tests.mm) came through the merge unchanged.
+- The shared core already includes faster forward and backward search, a single streaming indexer with line-ending counts, visual column seeks across tabs and Unicode, and [bounded wrapped layout](../src/large_file_wrap.h). Windows and Linux exercised this code. AppKit still needs a native build and visible testing on the Mac.
+
+### Mac work to finish
+
+1. **Start with Word Wrap on.** [mac_app.mm](../src/platform/macos/mac_app.mm) still initialises `_wordWrap` to false. Keep the user's choice across New, Open and switches between the two editors within a session. The Format menu and horizontal scroller should reflect the active mode.
+2. **Route unusually long lines to the large-file view.** Keep the 48 MiB file-size rule. For smaller files, `Document::StagedLoad::NeedsLongLineEditor()` detects a line of at least 131,072 native text units and excludes legacy ANSI. Check the staged text before committing it in `loadPath:error:`. If a mapped open fails, the previous note, selection, Undo and unsaved changes must survive. Check that opening a small note again restores ordinary editing and printing.
+3. **Keep the reader's position.** [mac_large_file_view.mm](../src/platform/macos/mac_large_file_view.mm) uses `_continuations`, `readRow:into:` and `revealCaret`. Test a viewport far from the caret. Wrap changes, font changes and resizing should keep the same text in view. Scrolling, mouse selection, spelling and keyboard navigation should agree on row boundaries. Compare `LargeFileWrap::Layout` in the [Windows](../src/platform/windows/large_file_view.cpp) and [GTK](../src/platform/linux/gtk_large_file_view.cpp) views. Keep drawing and hit testing bounded near the viewport. AppKit ranges and the piece tree both address UTF-16 units. Use [mac_text.h](../src/platform/macos/mac_text.h) at conversion boundaries.
+4. **Preserve Undo.** Type or replace selected text, scroll away, toggle wrap twice, then use ⌘Z. Verify native redo with ⇧⌘Z in ordinary notes and the existing mapped Undo in large files. A view change must preserve the selection direction, text, saved state and Undo history. Check that wrapping never inserts hard line breaks.
+
+### Reproduce the original scrolling bug
+
+The [large-file test suite](../tests/automation/test_large_file_mode.py) already generates the exact fixture in `test_wrapped_four_huge_coordinate_lines_scroll_and_edit_in_place`. The four lines occupy 67, 46, 28 and 9 MiB. The ASCII text `deep-marker` starts at byte 35,651,584 on line one. Reuse that generator for the Mac test and a disposable copy for manual testing.
+
+- Find the marker, select and replace it, then undo. Check the logical line stays at 1. Scroll a row and a page in each direction. Drag the thumb a third of the way down with the caret elsewhere. You should still be on line one. Cross into line two and back, then reach the last character of line four.
+- Try wrap on and off, trackpad scrolling, a narrow window, tabs, emoji and a proportional font. Save As to a fresh Unicode path, reopen it, and compare the bytes with the expected output. Verify the source is untouched. Try cancellation and an invalid file while there are unsaved edits.
+- Extend the coordinate test and `test_long_line_below_size_threshold_opens_edits_and_returns_to_native` to cover AppKit. The [Mac automation host](../src/platform/macos/mac_automation.mm) already supports `getLargeFileRange` and `getLargeFileState`. Add enough Mac viewport information to assert the visible text moved within the same logical line. The existing 48 MiB Mac test mostly covers short lines. Also enable the default-wrap assertion for macOS in [test_format_view_status.py](../tests/automation/test_format_view_status.py).
+
+### Verify on a logged-in Mac
+
+Run from the repo root with Xcode Command Line Tools, CMake and Python 3 installed. The separate build directory keeps earlier builds available.
+
+```sh
+build=build-macos-parity
+scripts/build-macos.sh --build-dir "$build" --configuration Release --universal
+scripts/test-macos.sh --build-dir "$build" --configuration Release
+app="$build/ClassicNotepadMac.app"
+binary="$app/Contents/MacOS/ClassicNotepadMac"
+python3 tests/automation/run_automation_tests.py --platform macos --binary "$binary" \
+  --json-results "$build/automation.json"
+lipo -archs "$binary"
+codesign --verify --deep --strict "$app"
+open -n "$app"
 ```
 
-Open an ordinary small file visibly and confirm that typing, undo, Save As, context menus, spelling, and closing still work.
+Check both `arm64` and `x86_64` slices and retain the macOS 11 deployment target. Exercise the visible app with the keyboard and trackpad. Update the [platform notes](../README.md#macos-appkit-target) to describe the verified behaviour. Report the files changed, test results, manual checks, any remaining gaps and the path to the tested app.
 
-### 2. Large-Mode Activation And First Usable Display
+### Prepare the three-platform release
 
-Add or verify macOS automation diagnostics equivalent to the bounded Linux/Windows state:
+The repository is [daveManDaveDude/classicNotepad](https://github.com/daveManDaveDude/classicNotepad). The Windows and Linux builds are Release x64 builds of version `1.3.2`. The planned tag is `v1.3.2`. No tag or release was made as part of the Windows/Linux merge.
 
-- active/editable/indexing state
-- file size and indexed bytes
-- UTF-16 character and logical line counts
-- caret and selection positions
-- top visible line
-- piece count and inserted-buffer size
-- first usable and full-index timings
-- bounded rendered/text-range retrieval only
+1. Locate the USB folder. Adjust the mount point if macOS chose another name. Verify the files before using them and read `BUILD-INFO.txt` for the exact source commit and test results.
 
-Opening a large file must return a caret-ready, typing-ready visible viewport within two seconds on local storage. First paint alone is not sufficient.
+   ```sh
+   usb="/Volumes/WIN11/ClassicNotepad-1.3.2"
+   (cd "$usb" && shasum -a 256 -c SHA256SUMS)
+   cat "$usb/BUILD-INFO.txt"
+   ```
 
-### 3. Visible Editing
+2. Run `scripts/package-macos.sh --build-dir build-macos-parity --fresh` from the repository root after the Mac work passes. It builds a universal Release app, runs CTest and automation, checks both architectures, ad-hoc signs the app and creates the ZIP. Confirm the packaged app opens. Describe the ad-hoc signature accurately in the release notes. The package is not notarised.
+3. Compare the final release commit to the source commit in `BUILD-INFO.txt`. If shared code, platform sources, version, resources or build settings affecting Windows or Linux changed, rebuild and retest the affected assets before releasing. Mac-only changes can use the supplied archives. Check the final commit is on GitHub and check for an existing tag or draft.
+4. When asked to publish, target the tested commit containing the Mac changes. Attach the three archives below to one GitHub release. If providing a checksum file, generate it over these three final archives. The USB checksum file also lists local handover files and predates the Mac build.
 
-Using actual visible input rather than direct model mutation, prove:
+| Release asset | Source |
+| --- | --- |
+| `ClassicNotepad-1.3.2-Windows-x64.zip` | USB. Contains the standalone EXE and licence. |
+| `ClassicNotepad-1.3.2-Linux-x86_64.tar.gz` | USB. Preserves the executable bit. Built on Ubuntu 24.04 with GTK4 and libspelling. See [Linux runtime packages](LINUX_BUILD_ENVIRONMENT.md#running-the-compiled-app). |
+| `ClassicNotepadMac-1.3.2-Release-universal.zip` | Mac checkout under `artifacts/macos/`. |
 
-- A click moves the caret to the clicked character.
-- Typing occurs at that position and is immediately painted.
-- Shift+Arrow and mouse drag select the expected text.
-- Page Down moves the caret/viewport without blank or fragmented frames.
-- Delete, Forward Delete, multiline paste, Select All, bounded Copy, Cut, Paste, and Undo operate on the edited tree.
-- The context menu invokes the same edit implementation as the menu bar and shortcuts.
-- Misspellings in visible rows are underlined and a spelling suggestion replaces text in the large document.
+The raw `ClassicNotepad.exe` and `ClassicNotepadGtk` on the stick are convenience copies. The two archives above contain those exact binaries. Verify these archive hashes against this note in Git before uploading.
 
-### 4. Search And Navigation
-
-Verify forward and backward Find, match case, whole word, Replace, scalable Replace All, and 64-bit Go To Line. Operations must not materialize the document. Reject stale results if the document changes during an operation.
-
-### 5. Save, Save As, And Reopen
-
-Test both immediate Save As while indexing is still active and Save As after indexing completes.
-
-For each test:
-
-1. Select a destination directory in `NSSavePanel` that is different from the source directory.
-2. Use a distinctive filename.
-3. Observe the wait/progress cursor while saving.
-4. Verify that the window title changes to the selected filename only after success.
-5. Verify the output exists inside the selected directory and does not exist beside the source.
-6. Verify the source hash is unchanged.
-7. Compare the complete saved-file hash with an independently constructed expected hash.
-8. Reopen the saved file and verify every edit.
-9. Make another edit, use normal Save, and verify the same destination changes atomically.
-10. Confirm no sibling temporary save file remains.
-
-Exercise paths containing spaces and non-ASCII characters as well as a normal ASCII path.
-
-### 6. Real 700 MiB Acceptance
-
-Create the fixture outside the repository and always remove the entire temporary directory on exit. The exact required source size is 734,003,200 bytes.
-
-One suitable deterministic generator is:
-
-```bash
-fixture_root="$(mktemp -d -t classic-notepad-macos-large.XXXXXX)"
-export FIXTURE_ROOT="$fixture_root"
-trap 'rm -rf "$fixture_root"' EXIT
-
-python3 - <<'PY'
-import os
-from pathlib import Path
-
-root = Path(os.environ["FIXTURE_ROOT"])
-path = root / "macos-large-734003200.txt"
-size = 734_003_200
-line = ("macOS large document acceptance 🚀 " + "0123456789abcdef" * 5 + "\r\n").encode("utf-8")
-
-with path.open("wb") as output:
-    remaining = size
-    block = line * 8192
-    while remaining >= len(block):
-        output.write(block)
-        remaining -= len(block)
-    while remaining >= len(line):
-        output.write(line)
-        remaining -= len(line)
-    output.write((b"Z" * remaining))
-
-assert path.stat().st_size == size
-print(path)
-PY
+```text
+5bad709345367ee56be0ca51e5a4b21291b363e55c1b7c734d9065ea2b5a72ef  ClassicNotepad-1.3.2-Windows-x64.zip
+cb49a283e360dbd7b130112c4b87370dcdec4774931e6c9d417def8f1b29ac24  ClassicNotepad-1.3.2-Linux-x86_64.tar.gz
 ```
-
-For this fixture, visibly verify:
-
-- beginning, indexed middle, and end content
-- click-to-caret and typing at all three locations
-- insertion, deletion, multiline paste, Time/Date, Find, Replace, Replace All, Undo, Select All, and bounded Copy
-- scrollbar stability and longest-line horizontal range
-- dirty title and clean-state restoration through Undo
-- immediate Save As, source-hash preservation, full output hash, reopen, another edit, and normal Save
-
-Record:
-
-- open-command time
-- first viewport paint
-- first caret-ready/typing-ready time
-- full-index time
-- click/caret latency
-- local edit and Undo latency
-- Page Down and Go To latency
-- Find, Replace, and Replace All latency
-- Save As and normal Save time
-- peak resident memory and physical footprint where available
-- piece count and inserted-buffer size
-- source/output sizes and SHA-256 hashes
-
-Performance gates:
-
-- First genuinely interactive display: at most 2 seconds.
-- Local edit and Undo after the location is available: normally below 100 ms.
-- Go To after indexing: normally below 500 ms.
-- No visible flashing, partial frame, or document-sized allocation.
-
-## Visible UI Requirement
-
-Use the Codex environment's available macOS computer-control or screen-interaction capability. Launch the final Release `.app`, interact with the actual AppKit window, and retain screenshots or concise visual observations for the report.
-
-Do not accept semantic automation commands such as `setSelection` or `insertText` as proof that click hit testing, first-responder behavior, caret painting, context menus, spelling, or Save As panels work.
-
-If Accessibility permission is required, report the exact permission needed and pause for the user rather than bypassing macOS security controls.
-
-## Final Matrix
-
-After the final source change, run:
-
-```bash
-scripts/build-macos.sh --build-dir build-macos --configuration Debug
-scripts/test-macos.sh --build-dir build-macos --configuration Debug
-python3 tests/automation/run_automation_tests.py \
-  --binary build-macos/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac \
-  --platform macos
-
-scripts/build-macos.sh --build-dir build-macos-release --configuration Release
-scripts/test-macos.sh --build-dir build-macos-release --configuration Release
-python3 tests/automation/run_automation_tests.py \
-  --binary build-macos-release/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac \
-  --platform macos
-
-file build-macos-release/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac
-codesign --verify --deep --strict build-macos-release/ClassicNotepadMac.app
-git diff --check
-git status --short
-```
-
-If a universal release is in scope, also run:
-
-```bash
-scripts/build-macos.sh --build-dir build-macos-universal --configuration Release --universal
-lipo -archs build-macos-universal/ClassicNotepadMac.app/Contents/MacOS/ClassicNotepadMac
-```
-
-## Completion Report
-
-Do not report success until the visible acceptance test passes. Include:
-
-- Mac model, macOS version, CPU architecture, RAM, and storage type.
-- Architecture implemented and exact files changed.
-- What shared Windows/Linux/core code was reused.
-- Caret, selection, viewport, spelling, search, and save design.
-- Debug build, CTest, and automation results.
-- Release build, CTest, and automation results.
-- Visible small-file regression results.
-- Visible large-file results and screenshots/observations.
-- Exact fixture sizes, timings, memory measurements, and hashes.
-- Confirmation that Save As used the selected directory.
-- Confirmation that source files were unchanged and temporary files were deleted.
-- Known limitations and remaining risks.
-
-Continue autonomously through implementation, tests, visible verification, failure diagnosis, and cleanup. Do not substitute a plan or model-only test result for a working macOS large-document editor.

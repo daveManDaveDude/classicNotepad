@@ -39,6 +39,19 @@ int WINAPI wWinMain(
         LocalFree(arguments);
     }
 
+    // The test runner owns this desktop. Join it before COM or the editor
+    // creates any windows, including those used by visible menu tests.
+    if (automationMode) {
+        wchar_t name[96]{};
+        const DWORD length = GetEnvironmentVariableW(L"CLASSIC_NOTEPAD_TEST_DESKTOP", name, ARRAYSIZE(name));
+        if (length) {
+            if (length >= ARRAYSIZE(name) || std::wstring(name).find(L"ClassicNotepadTests-") != 0) return 1;
+            const auto desktop = OpenDesktopW(name, 0, FALSE, DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU |
+                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (!desktop || !SetThreadDesktop(desktop)) return 1;
+        }
+    }
+
     ClassicNotepadApp app(instance);
     if (automationMode) {
         return app.RunAutomation(showCommand, initialFilePath, automationVisible);

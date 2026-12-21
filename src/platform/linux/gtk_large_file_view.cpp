@@ -1,14 +1,15 @@
 #include "gtk_large_file_view.h"
 
+#include "atomic_save.h"
 #include "encoding.h"
 #include "gtk_app.h"
+#include "editor_text_semantics.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <limits>
+#include <system_error>
 #include <vector>
 
 #include <fcntl.h>
@@ -23,9 +24,6 @@ namespace {
 
 constexpr std::size_t kInitialScanBytes = 1024U * 1024U;
 constexpr std::size_t kIndexChunkBytes = 8U * 1024U * 1024U;
-constexpr std::uint64_t kTargetPieceBytes = 64ULL * 1024ULL;
-constexpr std::uint64_t kMaximumRenderedLine = 64ULL * 1024ULL;
-
 std::uint64_t NowMilliseconds()
 {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -57,9 +55,9 @@ std::wstring NormalizeInsertedText(const std::wstring& text)
     return units;
 }
 
-std::wstring PlatformWideFromUtf16Units(const std::wstring& units)
+std::wstring PlatformWideFromUtf16Units(std::wstring_view units)
 {
-    if constexpr (sizeof(wchar_t) == 2U) return units;
+    if constexpr (sizeof(wchar_t) == 2U) return std::wstring(units);
     std::wstring text;
     text.reserve(units.size());
     for (std::size_t index = 0; index < units.size(); ++index) {
@@ -75,6 +73,22 @@ std::wstring PlatformWideFromUtf16Units(const std::wstring& units)
         text.push_back(units[index]);
     }
     return text;
+}
+
+std::string DisplayText(std::wstring_view units)
+{
+    return Utf8FromWide(PlatformWideFromUtf16Units(units));
+}
+
+// Pango returns byte offsets in UTF-8. The document and spelling ranges use
+// UTF-16 units, including two units for a supplementary scalar.
+std::size_t Utf16Length(const char* text, int bytes)
+{
+    std::size_t units = 0;
+    for (auto p = text; p < text + bytes; p = g_utf8_next_char(p)) {
+        units += static_cast<unsigned char>(*p) >= 0xf0 ? 2 : 1;
+    }
+    return units;
 }
 
 } // namespace
@@ -139,9 +153,13 @@ bool GtkLargeFileView::Open(const std::wstring& path, std::wstring& errorMessage
     }
     encoding_ = detected.encoding;
     dataOffset_ = detected.dataOffset;
-    appendedByte_ = dataOffset_;
-    scannedOffset_ = dataOffset_;
-    scanner_ = std::make_unique<LargeFileLineScanner>(encoding_, dataOffset_);
+    appendedByte_ = scannedOffset_ = dataOffset_;
+    appendedCharacter_ = 0;
+    builder_ = std::make_unique<LargeFilePieceBuilder>(encoding_, dataOffset_);
+    document_ = std::make_unique<LargeDocument>(encoding_,
+        [this](std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>& bytes) {
+            return CopyBytes(offset, length, bytes);
+        });
     startedMilliseconds_ = NowMilliseconds();
     cancel_.store(false);
     indexingComplete_.store(false);
@@ -149,6 +167,7 @@ bool GtkLargeFileView::Open(const std::wstring& path, std::wstring& errorMessage
     indexedBytes_.store(dataOffset_);
 
     root_ = gtk_grid_new();
+    g_object_ref_sink(root_);
     drawingArea_ = gtk_drawing_area_new();
     gtk_widget_set_focusable(drawingArea_, TRUE);
     gtk_widget_set_focus_on_click(drawingArea_, TRUE);
@@ -164,6 +183,12 @@ bool GtkLargeFileView::Open(const std::wstring& path, std::wstring& errorMessage
     gtk_grid_attach(GTK_GRID(root_), horizontalScrollbar_, 0, 1, 1, 1);
     g_signal_connect(verticalAdjustment_, "value-changed", G_CALLBACK(AdjustmentChanged), this);
     g_signal_connect(horizontalAdjustment_, "value-changed", G_CALLBACK(AdjustmentChanged), this);
+
+    g_signal_connect(drawingArea_, "resize", G_CALLBACK(Resize), this);
+    GtkEventController* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    g_signal_connect(scroll, "scroll", G_CALLBACK(Scroll), this);
+    gtk_widget_add_controller(drawingArea_, scroll);
+    gtk_widget_set_visible(horizontalScrollbar_, !wordWrap_);
 
     GtkEventController* key = gtk_event_controller_key_new();
     g_signal_connect(key, "key-pressed", G_CALLBACK(KeyPressed), this);
@@ -187,7 +212,7 @@ bool GtkLargeFileView::Open(const std::wstring& path, std::wstring& errorMessage
         Close();
         return false;
     }
-    if (document_ == nullptr) {
+    if (appendedByte_ == dataOffset_) {
         errorMessage = L"The first large-file viewport could not be indexed.";
         Close();
         return false;
@@ -196,7 +221,11 @@ bool GtkLargeFileView::Open(const std::wstring& path, std::wstring& errorMessage
     RefreshMetrics();
     RefreshAdjustments();
     progressSource_ = g_timeout_add(33, ProgressTick, this);
-    indexThread_ = std::thread(&GtkLargeFileView::IndexWorker, this);
+    try {
+        indexThread_ = std::thread(&GtkLargeFileView::IndexWorker, this);
+    } catch (const std::system_error&) {
+        IndexWorker();
+    }
     return true;
 }
 
@@ -212,7 +241,13 @@ void GtkLargeFileView::Close()
         std::lock_guard<std::mutex> lock(documentMutex_);
         document_.reset();
     }
-    scanner_.reset();
+    builder_.reset();
+    wrapped_.Reset();
+    rows_.clear();
+    topPosition_ = topLine_ = 0;
+    selectionStart_ = selectionEnd_ = selectionAnchor_ = caretPosition_ = 0;
+    g_clear_object(&layout_);
+    g_clear_object(&root_);
     if (mapping_ != nullptr) {
         munmap(const_cast<std::uint8_t*>(mapping_), static_cast<std::size_t>(fileSize_));
         mapping_ = nullptr;
@@ -229,7 +264,11 @@ void GtkLargeFileView::Close()
 GtkWidget* GtkLargeFileView::Widget() const { return root_; }
 GtkWidget* GtkLargeFileView::DrawingArea() const { return drawingArea_; }
 const std::wstring& GtkLargeFileView::Path() const { return path_; }
-LargeFileEncoding GtkLargeFileView::Encoding() const { return encoding_; }
+TextEncoding GtkLargeFileView::Encoding() const
+{
+    if (encoding_ == LargeFileEncoding::Utf16Le) return TextEncoding::Utf16LeBom;
+    return dataOffset_ == 3 ? TextEncoding::Utf8Bom : TextEncoding::Utf8NoBom;
+}
 
 GtkLargeFileView::State GtkLargeFileView::GetState() const
 {
@@ -245,12 +284,26 @@ GtkLargeFileView::State GtkLargeFileView::GetState() const
     state.selectionStart = selectionStart_;
     state.selectionEnd = selectionEnd_;
     state.caretPosition = caretPosition_;
-    state.topLine = verticalAdjustment_ == nullptr ? 0 : static_cast<std::uint64_t>(gtk_adjustment_get_value(verticalAdjustment_));
+    state.topLine = topLine_;
+    state.wordWrap = wordWrap_;
+    state.visibleRows = PageRows();
+    if (!rows_.empty()) {
+        state.viewportStart = rows_.front().start;
+        const auto& last = rows_[std::min<std::size_t>(rows_.size(), state.visibleRows) - 1];
+        state.viewportEnd = last.start + last.text.size();
+    }
+    if (verticalAdjustment_) {
+        state.scrollPosition = static_cast<int>(gtk_adjustment_get_value(verticalAdjustment_));
+        state.scrollMaximum = static_cast<int>(gtk_adjustment_get_upper(verticalAdjustment_) - 1);
+        state.scrollPage = static_cast<int>(gtk_adjustment_get_page_size(verticalAdjustment_));
+    }
+    if (state.indexingComplete) state.lineEndings = lineEndings_;
     state.firstUsableMilliseconds = firstUsableMilliseconds_.load();
     state.fullIndexMilliseconds = fullIndexMilliseconds_.load();
     std::unique_lock<std::mutex> lock(documentMutex_);
     if (document_ != nullptr) {
-        state.editable = true;
+        state.editable = state.encodingValid;
+        state.displayedCharacters = document_->DisplayedCharacterCount();
         state.modified = document_->IsModified();
         state.characterCount = document_->CharacterCount();
         state.lineCount = document_->LineCount();
@@ -290,9 +343,13 @@ void GtkLargeFileView::QueueDraw() { if (drawingArea_ != nullptr) gtk_widget_que
 
 void GtkLargeFileView::SetFont(const std::wstring& description)
 {
+    const bool keepCaret = wordWrap_ && wrapped_.Visible(caretPosition_);
+    if (wordWrap_ && topPosition_ && wrapped_.AtBottom()) topPosition_ = wrapped_.ScrollOffset();
     fontDescription_ = description;
+    wrapped_.Reset();
     RefreshMetrics();
     RefreshAdjustments();
+    if (keepCaret) EnsureCaretVisible();
     QueueDraw();
 }
 
@@ -304,150 +361,260 @@ bool GtkLargeFileView::CopyBytes(std::uint64_t offset, std::size_t length, std::
     return true;
 }
 
-wchar_t GtkLargeFileView::BoundaryCharacter(std::uint64_t offset) const
-{
-    if (offset >= fileSize_) return 0;
-    if (encoding_ == LargeFileEncoding::Utf16Le) {
-        if (offset + 1U >= fileSize_) return 0;
-        const wchar_t value = static_cast<wchar_t>(mapping_[offset] | (static_cast<std::uint16_t>(mapping_[offset + 1U]) << 8U));
-        return value == L'\r' || value == L'\n' ? value : wchar_t(1);
-    }
-    const std::uint8_t value = mapping_[offset];
-    return value == '\r' || value == '\n' ? static_cast<wchar_t>(value) : wchar_t(1);
-}
-
-bool GtkLargeFileView::AppendPiece(
-    std::uint64_t endByte, std::uint64_t endCharacter, std::uint64_t totalBreaks, std::wstring& errorMessage)
-{
-    if (endByte <= appendedByte_) return true;
-    if (endCharacter < appendedCharacter_ || totalBreaks < appendedBreaks_) return false;
-    const std::uint64_t unit = encoding_ == LargeFileEncoding::Utf16Le ? 2U : 1U;
-    LargeDocumentOriginalPiece piece{
-        appendedByte_, endByte - appendedByte_, endCharacter - appendedCharacter_, totalBreaks - appendedBreaks_,
-        BoundaryCharacter(appendedByte_), BoundaryCharacter(endByte - unit), true};
-    std::vector<LargeDocumentOriginalPiece> pieces{piece};
-    std::unique_lock<std::mutex> lock(documentMutex_);
-    if (document_ == nullptr) {
-        auto model = std::make_unique<LargeDocument>(encoding_,
-            [this](std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>& bytes) {
-                return CopyBytes(offset, length, bytes);
-            });
-        if (!model->Initialize(pieces, errorMessage)) return false;
-        document_ = std::move(model);
-    } else if (!document_->AppendOriginalPieces(pieces, errorMessage)) {
-        return false;
-    }
-    appendedByte_ = endByte;
-    appendedCharacter_ = endCharacter;
-    appendedBreaks_ = totalBreaks;
-    characterCount_.store(endCharacter);
-    lineCount_.store(totalBreaks + 1U);
-    return true;
-}
-
 bool GtkLargeFileView::AppendIndexedPieces(
-    const std::vector<std::uint64_t>& byteOffsets,
-    const std::vector<std::uint64_t>& characterOffsets,
-    std::uint64_t breaksBeforeBatch,
-    bool appendTail,
-    std::wstring& errorMessage)
+    const std::vector<LargeFilePieceSummary>& pieces, std::wstring& errorMessage)
 {
-    if (byteOffsets.size() != characterOffsets.size()) return false;
-    for (std::size_t index = 0; index < byteOffsets.size(); ++index) {
-        if (byteOffsets[index] >= SaturatingAdd(appendedByte_, kTargetPieceBytes)) {
-            const std::uint64_t breaks = breaksBeforeBatch + static_cast<std::uint64_t>(index) + 1U;
-            if (!AppendPiece(byteOffsets[index], characterOffsets[index], breaks, errorMessage)) return false;
-        }
-    }
-    if (!byteOffsets.empty()) {
-        const std::uint64_t breaks = breaksBeforeBatch + static_cast<std::uint64_t>(byteOffsets.size());
-        if (!AppendPiece(byteOffsets.back(), characterOffsets.back(), breaks, errorMessage)) return false;
-    }
-    if (appendTail && appendedByte_ < fileSize_) {
-        const std::uint64_t breaks = scanner_->CrlfCount() + scanner_->LfCount() + scanner_->CrCount();
-        if (!AppendPiece(fileSize_, scanner_->CharacterCount(), breaks, errorMessage)) return false;
-    }
+    std::lock_guard<std::mutex> lock(documentMutex_);
+    if (!document_->AppendIndexedPieces(pieces, fileSize_, appendedByte_, appendedCharacter_, errorMessage)) return false;
+    characterCount_.store(document_->CharacterCount());
+    lineCount_.store(document_->LineCount());
+    maximumLineColumns_.store(document_->MaximumLineColumns());
     return true;
 }
 
 bool GtkLargeFileView::ConsumeChunk(std::uint64_t offset, std::size_t length, std::wstring& errorMessage)
 {
-    std::vector<std::uint64_t> bytes;
-    std::vector<std::uint64_t> characters;
-    const std::uint64_t breaksBefore = scanner_->CrlfCount() + scanner_->LfCount() + scanner_->CrCount();
-    if (length != 0 && !scanner_->Consume(mapping_ + static_cast<std::size_t>(offset), length, offset, bytes, &characters)) {
+    std::vector<LargeFilePieceSummary> pieces;
+    if (!builder_->Consume(mapping_ + offset, length, offset, pieces)) {
         errorMessage = L"The large file contains invalid text encoding.";
         return false;
     }
     scannedOffset_ = offset + length;
     indexedBytes_.store(scannedOffset_);
-    maximumLineColumns_.store(scanner_->MaximumLineColumns());
-    return AppendIndexedPieces(bytes, characters, breaksBefore, false, errorMessage);
+    return AppendIndexedPieces(pieces, errorMessage);
 }
 
-void GtkLargeFileView::IndexWorker()
+void GtkLargeFileView::IndexWorker() try
 {
     std::wstring error;
     while (!cancel_.load() && scannedOffset_ < fileSize_) {
-        const std::uint64_t chunkOffset = scannedOffset_;
-        const std::size_t length = static_cast<std::size_t>(std::min<std::uint64_t>(kIndexChunkBytes, fileSize_ - chunkOffset));
-        if (!ConsumeChunk(chunkOffset, length, error)) {
+        const std::uint64_t offset = scannedOffset_;
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(kIndexChunkBytes, fileSize_ - offset));
+        if (!ConsumeChunk(offset, length, error)) {
             encodingValid_.store(false);
-            break;
+            return;
         }
         const long pageSize = std::max<long>(1, sysconf(_SC_PAGESIZE));
-        const std::uint64_t aligned = chunkOffset - chunkOffset % static_cast<std::uint64_t>(pageSize);
-        const std::uint64_t end = chunkOffset + length;
-        madvise(const_cast<std::uint8_t*>(mapping_) + static_cast<std::size_t>(aligned),
-            static_cast<std::size_t>(end - aligned), MADV_DONTNEED);
+        const auto aligned = offset - offset % static_cast<std::uint64_t>(pageSize);
+        madvise(const_cast<std::uint8_t*>(mapping_) + aligned, scannedOffset_ - aligned, MADV_DONTNEED);
     }
-    if (!cancel_.load() && encodingValid_.load()) {
-        std::vector<std::uint64_t> bytes;
-        std::vector<std::uint64_t> characters;
-        const std::uint64_t breaksBefore = scanner_->CrlfCount() + scanner_->LfCount() + scanner_->CrCount();
-        if (!scanner_->Finish(bytes, &characters) || !AppendIndexedPieces(bytes, characters, breaksBefore, true, error)) {
-            encodingValid_.store(false);
-        } else {
-            characterCount_.store(scanner_->CharacterCount());
-            lineCount_.store(scanner_->CrlfCount() + scanner_->LfCount() + scanner_->CrCount() + 1U);
-            maximumLineColumns_.store(scanner_->MaximumLineColumns());
-            indexedBytes_.store(fileSize_);
-            indexingComplete_.store(true);
-        }
+    if (cancel_.load()) return;
+    std::vector<LargeFilePieceSummary> pieces;
+    if (!builder_->Finish(pieces) || !AppendIndexedPieces(pieces, error) ||
+        appendedByte_ != fileSize_ || appendedCharacter_ != builder_->CharacterCount()) {
+        encodingValid_.store(false);
+        return;
     }
+    lineEndings_ = AnalyzeLineEndingCounts(builder_->CrlfCount(), builder_->LfCount(), builder_->CrCount());
     fullIndexMilliseconds_.store(NowMilliseconds() - startedMilliseconds_);
+    indexingComplete_.store(true);
+} catch (...) {
+    // WaitForIndex rejects the candidate and leaves the open note intact.
+    encodingValid_.store(false);
+}
+
+bool GtkLargeFileView::WaitForIndex(std::wstring& errorMessage)
+{
+    if (indexThread_.joinable()) indexThread_.join();
+    if (indexingComplete_.load()) return true;
+    errorMessage = L"The entire file could not be indexed. Check the text encoding and available memory.";
+    return false;
 }
 
 void GtkLargeFileView::RefreshMetrics()
 {
-    if (drawingArea_ == nullptr) return;
-    PangoLayout* layout = gtk_widget_create_pango_layout(drawingArea_, "M");
-    pango_layout_set_width(layout, -1);
-    pango_layout_set_single_paragraph_mode(layout, TRUE);
+    if (!drawingArea_) return;
+    g_clear_object(&layout_);
+    layout_ = gtk_widget_create_pango_layout(drawingArea_, "M");
+    pango_layout_set_single_paragraph_mode(layout_, TRUE);
     const std::string font = Utf8FromWide(fontDescription_);
     PangoFontDescription* description = pango_font_description_from_string(font.c_str());
-    pango_layout_set_font_description(layout, description);
-    int width = 0;
-    int height = 0;
-    pango_layout_get_pixel_size(layout, &width, &height);
+    pango_layout_set_font_description(layout_, description);
+    pango_font_description_free(description);
+    int width = 0, height = 0;
+    pango_layout_get_pixel_size(layout_, &width, &height);
     characterWidth_ = std::max(1, width);
     lineHeight_ = std::max(1, height + 2);
-    pango_font_description_free(description);
-    g_object_unref(layout);
 }
 
-void GtkLargeFileView::RefreshAdjustments()
+int GtkLargeFileView::ViewWidth() const
 {
-    if (verticalAdjustment_ == nullptr || horizontalAdjustment_ == nullptr || drawingArea_ == nullptr) return;
-    const int height = std::max(1, gtk_widget_get_height(drawingArea_));
-    const int width = std::max(1, gtk_widget_get_width(drawingArea_));
-    const double visibleLines = std::max(1, height / std::max(1, lineHeight_));
-    const double lines = static_cast<double>(std::max<std::uint64_t>(1U, lineCount_.load()));
-    gtk_adjustment_configure(verticalAdjustment_, std::min(gtk_adjustment_get_value(verticalAdjustment_), std::max(0.0, lines - visibleLines)),
-        0.0, lines, 1.0, visibleLines, visibleLines);
-    const double contentWidth = static_cast<double>(maximumLineColumns_.load()) * characterWidth_ + 8.0;
-    gtk_adjustment_configure(horizontalAdjustment_, std::min(gtk_adjustment_get_value(horizontalAdjustment_), std::max(0.0, contentWidth - width)),
-        0.0, std::max<double>(width, contentWidth), characterWidth_, std::max(1, width - characterWidth_), width);
+    const int width = drawingArea_ ? gtk_widget_get_width(drawingArea_) : 0;
+    return width > 0 ? width : 800;
+}
+
+int GtkLargeFileView::PageRows() const
+{
+    const int height = drawingArea_ ? gtk_widget_get_height(drawingArea_) : 0;
+    return std::max(1, (height > 0 ? height : 500) / lineHeight_);
+}
+
+void GtkLargeFileView::SetWordWrap(bool enabled)
+{
+    if (wordWrap_ == enabled) return;
+    const int row = CaretRow();
+    const int x = row >= 0 && row < PageRows() ? PositionX(rows_[row], caretPosition_) : -1;
+    const auto reveal = x >= 0 && x < ViewWidth() ? caretPosition_ : topPosition_;
+    wordWrap_ = enabled;
+    preferredX_ = -1;
+    trailingCaret_ = false;
+    wheelRemainder_ = 0;
+    wrapped_.Reset();
+    if (!drawingArea_) return;
+    gtk_widget_set_visible(horizontalScrollbar_, !enabled);
+    RefreshAdjustments();
+    EnsurePositionVisible(reveal);
+    QueueDraw();
+}
+
+int GtkLargeFileView::PositionX(const DisplayRow& row, std::uint64_t position) const
+{
+    const auto offset = position <= row.start ? 0 : std::min<std::uint64_t>(position - row.start, row.text.size());
+    const auto utf8 = DisplayText(row.text);
+    const auto index = DisplayText(std::wstring_view(row.text).substr(0, offset)).size();
+    pango_layout_set_text(layout_, utf8.data(), static_cast<int>(utf8.size()));
+    PangoRectangle cursor{};
+    pango_layout_get_cursor_pos(layout_, static_cast<int>(index), &cursor, nullptr);
+    return row.x + PANGO_PIXELS(cursor.x);
+}
+
+std::uint64_t GtkLargeFileView::PositionAtX(const DisplayRow& row, double x) const
+{
+    if (row.text.empty()) return row.start;
+    const auto utf8 = DisplayText(row.text);
+    pango_layout_set_text(layout_, utf8.data(), static_cast<int>(utf8.size()));
+    int index = 0, trailing = 0;
+    pango_layout_xy_to_index(layout_, static_cast<int>((x - row.x) * PANGO_SCALE), 0, &index, &trailing);
+    const auto end = g_utf8_offset_to_pointer(utf8.data() + index, trailing);
+    return row.start + Utf16Length(utf8.data(), static_cast<int>(end - utf8.data()));
+}
+
+void GtkLargeFileView::LayoutRows(int move)
+{
+    rows_.clear();
+    if (!layout_) return;
+    const int width = std::max(1, ViewWidth() - 8);
+    const int page = PageRows();
+    std::wstring error;
+    std::lock_guard<std::mutex> lock(documentMutex_);
+    if (!document_) return;
+    if (wordWrap_) {
+        const auto measure = [&](std::wstring_view text) {
+            const auto utf8 = DisplayText(text);
+            pango_layout_set_text(layout_, utf8.data(), static_cast<int>(utf8.size()));
+            const auto* first = pango_layout_get_line_readonly(layout_, 0);
+            return first ? Utf16Length(utf8.data(), first->length) : text.size();
+        };
+        pango_layout_set_width(layout_, width * PANGO_SCALE);
+        pango_layout_set_wrap(layout_, PANGO_WRAP_CHAR);
+        const bool success = wrapped_.Layout(*document_, topPosition_, move, width,
+            width / characterWidth_, page, measure, error);
+        pango_layout_set_width(layout_, -1);
+        if (!success) return;
+        topPosition_ = wrapped_[0].start;
+        topLine_ = wrapped_[0].line;
+        for (std::size_t i = 0; i < wrapped_.Size(); ++i) {
+            const auto& row = wrapped_[i];
+            rows_.push_back({row.start, row.text, 4, row.continues});
+        }
+        return;
+    }
+
+    const auto vertical = LargeFileScrollMapping::Create(document_->LineCount(), page);
+    topLine_ = std::min(topLine_, vertical.MaximumTop());
+    const double extent = gtk_adjustment_get_upper(horizontalAdjustment_) - ViewWidth();
+    const double fraction = extent > 0 ? gtk_adjustment_get_value(horizontalAdjustment_) / extent : 0;
+    // Read context on both sides of the horizontal anchor. Never send an
+    // entire multi-megabyte line to Pango or the spelling provider.
+    const auto context = static_cast<std::uint64_t>(std::min(8192, width + 32));
+    for (auto line = topLine_; line < document_->LineCount() && rows_.size() < static_cast<std::size_t>(page + 2); ++line) {
+        std::uint64_t start = 0, end = 0, next = 0;
+        if (!document_->LineRange(line, start, end, next, error)) break;
+        const auto column = static_cast<std::uint64_t>((end - start) * fraction);
+        const auto left = column > context ? column - context : 0;
+        const auto right = std::min(end - start, column + context);
+        DisplayRow row{start + left, {}, 4, false};
+        if (!document_->ReadRange(row.start, right - left, row.text, error)) break;
+        if (!row.text.empty() && IsLowSurrogateUnit(row.text.front())) {
+            row.text.erase(0, 1);
+            ++row.start;
+        }
+        if (!row.text.empty() && IsHighSurrogateUnit(row.text.back())) row.text.pop_back();
+        auto anchor = start + column;
+        if (anchor < row.start + row.text.size() && IsLowSurrogateUnit(row.text[anchor - row.start])) --anchor;
+        if (rows_.empty()) topPosition_ = anchor;
+        row.x += static_cast<int>(std::round(width * fraction)) - (PositionX(row, anchor) - 4);
+        rows_.push_back(std::move(row));
+    }
+}
+
+void GtkLargeFileView::RefreshAdjustments(int move)
+{
+    if (!drawingArea_ || !layout_ || updatingScrollbars_) return;
+    updatingScrollbars_ = true;
+    const auto width = ViewWidth();
+    const double extent = wordWrap_ ? width :
+        std::max<double>(width, static_cast<double>(maximumLineColumns_.load()) * characterWidth_ + 8);
+    gtk_adjustment_configure(horizontalAdjustment_,
+        std::min(gtk_adjustment_get_value(horizontalAdjustment_), extent - width),
+        0, extent, characterWidth_, std::max(1, width - characterWidth_), width);
+    LayoutRows(move);
+    const auto mapping = wordWrap_ ? wrapped_.ScrollMapping() :
+        LargeFileScrollMapping::Create(lineCount_.load(), PageRows());
+    const int position = mapping.TopToPosition(wordWrap_ ? wrapped_.ScrollOffset() : topLine_);
+    const int step = std::max(1, static_cast<int>(mapping.Page() / PageRows()));
+    gtk_adjustment_configure(verticalAdjustment_, position, 0, mapping.RangeMaximum() + 1.0,
+        step, std::max<double>(step, mapping.Page() - step), mapping.Page());
+    updatingScrollbars_ = false;
+}
+
+void GtkLargeFileView::Resize(GtkDrawingArea*, int, int, gpointer userData)
+{
+    auto& view = *static_cast<GtkLargeFileView*>(userData);
+    const bool visible = view.wordWrap_ ? view.wrapped_.Visible(view.caretPosition_) : view.CaretRow() >= 0;
+    if (view.wordWrap_ && view.topPosition_ && view.wrapped_.AtBottom()) {
+        view.topPosition_ = view.wrapped_.ScrollOffset();
+    }
+    view.RefreshAdjustments();
+    if (visible) view.EnsureCaretVisible();
+}
+
+void GtkLargeFileView::ScrollRows(int rows)
+{
+    if (!wordWrap_) {
+        if (rows < 0) topLine_ -= std::min<std::uint64_t>(topLine_, -rows);
+        else topLine_ = SaturatingAdd(topLine_, rows);
+    }
+    RefreshAdjustments(rows);
+    QueueDraw();
+}
+
+void GtkLargeFileView::ScrollTo(int position)
+{
+    const auto mapping = wordWrap_ ? wrapped_.ScrollMapping() :
+        LargeFileScrollMapping::Create(lineCount_.load(), PageRows());
+    const auto anchor = mapping.PositionToTop(std::max(0, position));
+    if (wordWrap_) topPosition_ = anchor;
+    else topLine_ = anchor;
+    RefreshAdjustments();
+    QueueDraw();
+}
+
+gboolean GtkLargeFileView::Scroll(GtkEventControllerScroll* controller, double dx, double dy, gpointer userData)
+{
+    auto& view = *static_cast<GtkLargeFileView*>(userData);
+    const auto state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(controller));
+    if (!view.wordWrap_ && ((state & GDK_SHIFT_MASK) || std::abs(dx) > std::abs(dy))) {
+        auto* adjustment = view.horizontalAdjustment_;
+        const double step = std::abs(dx) > std::abs(dy) ? dx : dy;
+        gtk_adjustment_set_value(adjustment, gtk_adjustment_get_value(adjustment) + step * 3 * view.characterWidth_);
+    } else {
+        view.wheelRemainder_ += dy * 3;
+        const int rows = static_cast<int>(std::clamp(view.wheelRemainder_, -4096.0, 4096.0));
+        view.wheelRemainder_ -= rows;
+        if (rows) view.ScrollRows(rows);
+    }
+    return TRUE;
 }
 
 void GtkLargeFileView::NotifyChanged()
@@ -475,111 +642,89 @@ void GtkLargeFileView::Draw(GtkDrawingArea*, cairo_t* cr, int width, int height,
 
 void GtkLargeFileView::Paint(cairo_t* cr, int width, int height)
 {
-    if (lineHeight_ < 8 || characterWidth_ < 4) {
-        RefreshMetrics();
-        RefreshAdjustments();
-    }
-    cairo_set_source_rgb(cr, darkMode_ ? 0.075 : 1.0, darkMode_ ? 0.075 : 1.0, darkMode_ ? 0.075 : 1.0);
+    const double background = darkMode_ ? 0.075 : 1;
+    cairo_set_source_rgb(cr, background, background, background);
     cairo_paint(cr);
-    const std::uint64_t top = verticalAdjustment_ == nullptr ? 0 : static_cast<std::uint64_t>(gtk_adjustment_get_value(verticalAdjustment_));
-    const double horizontal = horizontalAdjustment_ == nullptr ? 0 : gtk_adjustment_get_value(horizontalAdjustment_);
-    const int visible = std::max(1, height / std::max(1, lineHeight_) + 2);
-    PangoLayout* layout = gtk_widget_create_pango_layout(drawingArea_, nullptr);
-    pango_layout_set_width(layout, -1);
-    pango_layout_set_single_paragraph_mode(layout, TRUE);
-    const std::string font = Utf8FromWide(fontDescription_);
-    PangoFontDescription* description = pango_font_description_from_string(font.c_str());
-    pango_layout_set_font_description(layout, description);
-    for (int row = 0; row < visible; ++row) {
-        const std::uint64_t line = top + static_cast<std::uint64_t>(row);
-        std::uint64_t start = 0, end = 0, next = 0;
-        std::wstring text;
-        std::wstring error;
-        {
-            std::lock_guard<std::mutex> lock(documentMutex_);
-            if (document_ == nullptr || line >= document_->LineCount() ||
-                !document_->LineRange(line, start, end, next, error) ||
-                !document_->ReadRange(start, std::min<std::uint64_t>(end - start, kMaximumRenderedLine), text, error)) continue;
-        }
-        std::wstring expanded;
-        std::uint64_t column = 0;
-        for (wchar_t ch : text) {
-            if (ch == L'\t') {
-                const std::uint64_t spaces = 8U - column % 8U;
-                expanded.append(static_cast<std::size_t>(spaces), L' ');
-                column += spaces;
-            } else {
-                expanded.push_back(ch);
-                ++column;
-            }
-        }
-        const std::wstring displayText = PlatformWideFromUtf16Units(expanded);
-        const std::string utf8 = Utf8FromWide(displayText);
-        pango_layout_set_text(layout, utf8.c_str(), static_cast<int>(utf8.size()));
-        const double y = static_cast<double>(row * lineHeight_);
-        const std::uint64_t selectedStart = std::min(selectionStart_, selectionEnd_);
-        const std::uint64_t selectedEnd = std::max(selectionStart_, selectionEnd_);
-        if (selectedEnd > start && selectedStart < end) {
-            const double left = 4.0 + (std::max(selectedStart, start) - start) * characterWidth_ - horizontal;
-            const double right = 4.0 + (std::min(selectedEnd, end) - start) * characterWidth_ - horizontal;
+    if (!layout_) return;
+    const int caretRow = CaretRow();
+    for (std::size_t i = 0; i < rows_.size() && i * lineHeight_ < static_cast<std::size_t>(height); ++i) {
+        const auto& row = rows_[i];
+        const auto end = row.start + row.text.size();
+        const double y = static_cast<double>(i * lineHeight_);
+        const auto first = std::max(row.start, std::min(selectionStart_, selectionEnd_));
+        const auto last = std::min(end, std::max(selectionStart_, selectionEnd_));
+        if (first < last) {
+            const double left = PositionX(row, first);
+            const double right = PositionX(row, last);
             cairo_set_source_rgb(cr, darkMode_ ? 0.18 : 0.70, darkMode_ ? 0.36 : 0.82, darkMode_ ? 0.62 : 1.0);
-            cairo_rectangle(cr, left, y, std::max(1.0, right - left), lineHeight_);
+            cairo_rectangle(cr, std::min(left, right), y, std::max(1.0, std::abs(right - left)), lineHeight_);
             cairo_fill(cr);
         }
-        cairo_set_source_rgb(cr, darkMode_ ? 0.93 : 0.05, darkMode_ ? 0.93 : 0.05, darkMode_ ? 0.93 : 0.05);
-        cairo_move_to(cr, 4.0 - horizontal, y + 1.0);
-        pango_cairo_show_layout(cr, layout);
-        if (spellCheckCallback_) {
+        const auto text = PlatformWideFromUtf16Units(row.text);
+        const auto utf8 = Utf8FromWide(text);
+        pango_layout_set_text(layout_, utf8.data(), static_cast<int>(utf8.size()));
+        const double foreground = darkMode_ ? 0.93 : 0.05;
+        cairo_set_source_rgb(cr, foreground, foreground, foreground);
+        cairo_move_to(cr, row.x, y + 1.0);
+        pango_cairo_show_layout(cr, layout_);
+        if (spellCheckCallback_ && !text.empty()) {
             auto cached = std::find_if(spellCache_.begin(), spellCache_.end(), [&](const SpellCacheEntry& entry) {
-                return entry.line == line && entry.text == displayText;
+                return entry.line == row.start && entry.text == text;
             });
             if (cached == spellCache_.end()) {
                 if (spellCache_.size() >= 128U) spellCache_.erase(spellCache_.begin());
-                spellCache_.push_back({ line, displayText, spellCheckCallback_(displayText) });
+                spellCache_.push_back({row.start, text, spellCheckCallback_(text)});
                 cached = std::prev(spellCache_.end());
             }
             for (const SpellIssue& issue : cached->issues) {
-                if (issue.lengthUtf16 == 0U || issue.startUtf16 >= expanded.size()) continue;
-                const double left = 4.0 + static_cast<double>(issue.startUtf16) * characterWidth_ - horizontal;
-                const double right = 4.0 + static_cast<double>(std::min<std::size_t>(
-                    expanded.size(), issue.startUtf16 + issue.lengthUtf16)) * characterWidth_ - horizontal;
+                if (issue.lengthUtf16 == 0U || issue.startUtf16 >= row.text.size()) continue;
+                const double left = PositionX(row, row.start + issue.startUtf16);
+                const double right = PositionX(row, row.start + issue.startUtf16 + issue.lengthUtf16);
                 if (right <= 0.0 || left >= width) continue;
                 const double underlineY = y + lineHeight_ - 2.0;
                 cairo_set_source_rgb(cr, 0.88, 0.08, 0.08);
                 cairo_set_line_width(cr, 1.0);
                 cairo_move_to(cr, left, underlineY);
                 bool down = true;
-                for (double underlineX = left + 2.0; underlineX < right; underlineX += 2.0) {
-                    cairo_line_to(cr, underlineX, underlineY + (down ? 1.5 : -1.5));
+                for (double x = left + 2.0; x < right; x += 2.0) {
+                    cairo_line_to(cr, x, underlineY + (down ? 1.5 : -1.5));
                     down = !down;
                 }
                 cairo_line_to(cr, right, underlineY);
                 cairo_stroke(cr);
             }
         }
-        if (gtk_widget_has_focus(drawingArea_) && caretPosition_ >= start && caretPosition_ <= end) {
-            const double caretX = 4.0 + (caretPosition_ - start) * characterWidth_ - horizontal;
-            cairo_set_source_rgb(cr, darkMode_ ? 1.0 : 0.0, darkMode_ ? 1.0 : 0.0, darkMode_ ? 1.0 : 0.0);
+        if (gtk_widget_has_focus(drawingArea_) && static_cast<int>(i) == caretRow) {
+            const double x = PositionX(row, caretPosition_) + 0.5;
+            cairo_set_source_rgb(cr, foreground, foreground, foreground);
             cairo_set_line_width(cr, 1.0);
-            cairo_move_to(cr, caretX, y + 1.0);
-            cairo_line_to(cr, caretX, y + lineHeight_ - 1.0);
+            cairo_move_to(cr, x, y + 1.0);
+            cairo_line_to(cr, x, y + lineHeight_ - 1.0);
             cairo_stroke(cr);
         }
     }
-    pango_font_description_free(description);
-    g_object_unref(layout);
 }
 
-bool GtkLargeFileView::HitTest(double x, double y, std::uint64_t& position, std::wstring& errorMessage)
+int GtkLargeFileView::RowForPosition(std::uint64_t position) const
 {
-    const std::uint64_t top = static_cast<std::uint64_t>(gtk_adjustment_get_value(verticalAdjustment_));
-    const std::uint64_t line = top + static_cast<std::uint64_t>(std::max(0.0, y) / lineHeight_);
-    std::uint64_t start = 0, end = 0, next = 0;
-    std::lock_guard<std::mutex> lock(documentMutex_);
-    if (document_ == nullptr || line >= document_->LineCount() || !document_->LineRange(line, start, end, next, errorMessage)) return false;
-    const double documentX = x + gtk_adjustment_get_value(horizontalAdjustment_) - 4.0;
-    const std::uint64_t column = documentX <= 0 ? 0 : static_cast<std::uint64_t>(std::llround(documentX / characterWidth_));
-    position = std::min(end, SaturatingAdd(start, column));
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        const auto& row = rows_[i];
+        const auto end = row.start + row.text.size();
+        if (position >= row.start &&
+            (position < end || (position == end && (!row.continues || (trailingCaret_ && position == caretPosition_))))) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool GtkLargeFileView::HitTest(double x, double y, std::uint64_t& position, std::wstring&)
+{
+    if (rows_.empty()) return false;
+    const auto i = static_cast<std::size_t>(std::max(0.0, y) / lineHeight_);
+    const auto& row = rows_[std::min(i, rows_.size() - 1)];
+    position = PositionAtX(row, x);
+    trailingCaret_ = row.continues && position == row.start + row.text.size();
     return true;
 }
 
@@ -621,17 +766,10 @@ void GtkLargeFileView::ShowContextMenu(double x, double y, std::uint64_t positio
 
 void GtkLargeFileView::ShowCaretContextMenu()
 {
-    std::wstring error;
-    LargeDocumentLineColumn coordinate;
-    {
-        std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error)) return;
-    }
-    const double x = 4.0 + static_cast<double>(coordinate.column) * characterWidth_ -
-        gtk_adjustment_get_value(horizontalAdjustment_);
-    const double y = (static_cast<double>(coordinate.line) - gtk_adjustment_get_value(verticalAdjustment_) + 1.0) *
-        lineHeight_;
-    ShowContextMenu(std::max(0.0, x), std::max(0.0, y), caretPosition_);
+    EnsureCaretVisible();
+    const int row = CaretRow();
+    if (row < 0) return;
+    ShowContextMenu(PositionX(rows_[row], caretPosition_), (row + 1) * lineHeight_, caretPosition_);
 }
 
 void GtkLargeFileView::DragBegin(GtkGestureDrag*, double x, double y, gpointer userData)
@@ -658,76 +796,85 @@ void GtkLargeFileView::DragUpdate(GtkGestureDrag*, double x, double y, gpointer 
     }
 }
 
-void GtkLargeFileView::AdjustmentChanged(GtkAdjustment*, gpointer userData)
+void GtkLargeFileView::AdjustmentChanged(GtkAdjustment* adjustment, gpointer userData)
 {
-    static_cast<GtkLargeFileView*>(userData)->QueueDraw();
-}
-
-bool GtkLargeFileView::CurrentLineRange(std::uint64_t& start, std::uint64_t& end, std::uint64_t& next, std::wstring& errorMessage) const
-{
-    std::lock_guard<std::mutex> lock(documentMutex_);
-    if (document_ == nullptr) return false;
-    LargeDocumentLineColumn coordinate;
-    if (!document_->PositionToLineColumn(caretPosition_, coordinate, errorMessage)) return false;
-    return document_->LineRange(coordinate.line, start, end, next, errorMessage);
+    auto& view = *static_cast<GtkLargeFileView*>(userData);
+    if (view.updatingScrollbars_) return;
+    if (adjustment == view.verticalAdjustment_) {
+        view.ScrollTo(static_cast<int>(std::round(gtk_adjustment_get_value(adjustment))));
+    } else {
+        view.LayoutRows();
+        view.QueueDraw();
+    }
 }
 
 void GtkLargeFileView::MoveHorizontal(bool right, bool extend)
 {
-    std::uint64_t wanted = caretPosition_;
-    {
+    auto wanted = caretPosition_;
+    if (!extend && selectionStart_ != selectionEnd_) {
+        wanted = right ? std::max(selectionStart_, selectionEnd_) : std::min(selectionStart_, selectionEnd_);
+    } else {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr) return;
-        if (!extend && selectionStart_ != selectionEnd_) wanted = right ? std::max(selectionStart_, selectionEnd_) : std::min(selectionStart_, selectionEnd_);
-        else if (right && wanted < document_->CharacterCount()) ++wanted;
-        else if (!right && wanted > 0) --wanted;
-        std::wstring ignored;
-        while (wanted > 0 && wanted < document_->CharacterCount() && !document_->IsCharacterBoundary(wanted, ignored)) wanted += right ? 1 : -1;
+        const auto start = wanted > 2 ? wanted - 2 : 0;
+        std::wstring context, error;
+        if (!document_ || !document_->ReadRange(start, 4, context, error)) return;
+        TextUnitRange range;
+        if (!CollapsedDeleteRange(context, wanted - start, !right, range)) return;
+        wanted = start + (right ? range.end : range.start);
     }
-    if (extend) { selectionStart_ = selectionAnchor_; selectionEnd_ = wanted; }
-    else selectionStart_ = selectionEnd_ = selectionAnchor_ = wanted;
-    caretPosition_ = wanted;
-    EnsureCaretVisible(); NotifyChanged();
+    std::wstring error;
+    SetSelection(extend ? selectionAnchor_ : wanted, wanted, error);
 }
 
 void GtkLargeFileView::MoveVertical(int lines, bool extend)
 {
-    std::wstring error;
-    LargeDocumentLineColumn coordinate;
-    std::unique_lock<std::mutex> lock(documentMutex_);
-    if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error)) return;
-    const std::uint64_t target = lines < 0 && static_cast<std::uint64_t>(-lines) > coordinate.line ? 0 :
-        std::min<std::uint64_t>(document_->LineCount() - 1U, coordinate.line + lines);
-    std::uint64_t start = 0, end = 0, next = 0;
-    if (!document_->LineRange(target, start, end, next, error)) return;
-    const std::uint64_t wanted = std::min(end, start + preferredColumn_);
-    caretPosition_ = wanted;
-    if (extend) { selectionStart_ = selectionAnchor_; selectionEnd_ = wanted; }
-    else selectionStart_ = selectionEnd_ = selectionAnchor_ = wanted;
-    lock.unlock();
-    EnsureCaretVisible(); NotifyChanged();
+    if (CaretRow() < 0 || CaretRow() >= PageRows()) EnsureCaretVisible();
+    const int current = CaretRow();
+    if (current < 0) return;
+    if (preferredX_ < 0) preferredX_ = PositionX(rows_[current], caretPosition_);
+    const int target = current + lines;
+    const int bounded = std::clamp(target, 0, PageRows() - 1);
+    if (target != bounded) ScrollRows(target - bounded);
+    if (rows_.empty()) return;
+    const auto& row = rows_[std::min<std::size_t>(bounded, rows_.size() - 1)];
+    const auto wanted = PositionAtX(row, preferredX_);
+    trailingCaret_ = row.continues && wanted == row.start + row.text.size();
+    if (!extend) selectionAnchor_ = wanted;
+    selectionStart_ = selectionAnchor_;
+    selectionEnd_ = caretPosition_ = wanted;
+    EnsureCaretVisible(true);
+    NotifyChanged();
 }
 
 void GtkLargeFileView::MoveLineEdge(bool end, bool document, bool extend)
 {
     std::uint64_t wanted = 0;
     std::wstring error;
-    {
+    bool trailing = false;
+    if (document) {
+        if (end && !WaitForIndex(error)) return;
+        wanted = end ? characterCount_.load() : 0;
+    } else if (wordWrap_) {
+        if (CaretRow() < 0) EnsureCaretVisible();
+        const auto index = CaretRow();
+        if (index < 0) return;
+        const auto& row = rows_[index];
+        wanted = row.start + (end ? row.text.size() : 0);
+        trailing = end && row.continues;
+    } else {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr) return;
-        if (document) wanted = end ? document_->CharacterCount() : 0;
-        else {
-            LargeDocumentLineColumn coordinate;
-            std::uint64_t start = 0, lineEnd = 0, next = 0;
-            if (!document_->PositionToLineColumn(caretPosition_, coordinate, error) ||
-                !document_->LineRange(coordinate.line, start, lineEnd, next, error)) return;
-            wanted = end ? lineEnd : start;
-        }
+        LargeDocumentLineColumn coordinate;
+        std::uint64_t start = 0, lineEnd = 0, next = 0;
+        if (!document_ || !document_->PositionToLineColumn(caretPosition_, coordinate, error) ||
+            !document_->LineRange(coordinate.line, start, lineEnd, next, error)) return;
+        wanted = end ? lineEnd : start;
     }
-    caretPosition_ = wanted;
-    if (extend) { selectionStart_ = selectionAnchor_; selectionEnd_ = wanted; }
-    else selectionStart_ = selectionEnd_ = selectionAnchor_ = wanted;
-    EnsureCaretVisible(); NotifyChanged();
+    trailingCaret_ = trailing;
+    if (!extend) selectionAnchor_ = wanted;
+    selectionStart_ = selectionAnchor_;
+    selectionEnd_ = caretPosition_ = wanted;
+    EnsureCaretVisible();
+    NotifyChanged();
 }
 
 gboolean GtkLargeFileView::KeyPressed(GtkEventControllerKey*, guint keyval, guint, GdkModifierType state, gpointer userData)
@@ -743,16 +890,14 @@ gboolean GtkLargeFileView::KeyPressed(GtkEventControllerKey*, guint keyval, guin
     case GDK_KEY_Down: view->MoveVertical(1, shift); return TRUE;
     case GDK_KEY_Home: view->MoveLineEdge(false, control, shift); return TRUE;
     case GDK_KEY_End: view->MoveLineEdge(true, control, shift); return TRUE;
-    case GDK_KEY_Page_Up: view->MoveVertical(-std::max(1, gtk_widget_get_height(view->drawingArea_) / view->lineHeight_), shift); return TRUE;
-    case GDK_KEY_Page_Down: view->MoveVertical(std::max(1, gtk_widget_get_height(view->drawingArea_) / view->lineHeight_), shift); return TRUE;
+    case GDK_KEY_Page_Up: view->MoveVertical(-std::max(1, view->PageRows() - 1), shift); return TRUE;
+    case GDK_KEY_Page_Down: view->MoveVertical(std::max(1, view->PageRows() - 1), shift); return TRUE;
     case GDK_KEY_BackSpace:
-        if (view->selectionStart_ == view->selectionEnd_ && view->caretPosition_ > 0) view->selectionStart_ = view->caretPosition_ - 1U;
-        { std::wstring error; view->DeleteSelection(error); }
+    case GDK_KEY_Delete: {
+        std::wstring error;
+        view->Delete(keyval == GDK_KEY_BackSpace, error);
         return TRUE;
-    case GDK_KEY_Delete:
-        if (view->selectionStart_ == view->selectionEnd_) view->selectionEnd_ = view->caretPosition_ + 1U;
-        { std::wstring error; view->DeleteSelection(error); }
-        return TRUE;
+    }
     case GDK_KEY_Return:
     case GDK_KEY_KP_Enter:
         { std::wstring error; view->ReplaceSelection(L"\r\n", error); }
@@ -786,27 +931,53 @@ void GtkLargeFileView::KeyReleased(
     }
 }
 
-void GtkLargeFileView::EnsureCaretVisible()
+void GtkLargeFileView::EnsureCaretVisible(bool keepPreferredX)
 {
+    if (!drawingArea_) return;
+    if (!keepPreferredX) preferredX_ = -1;
+    EnsurePositionVisible(caretPosition_);
+}
+
+void GtkLargeFileView::EnsurePositionVisible(std::uint64_t position)
+{
+    const int page = PageRows();
+    if (wordWrap_) {
+        const int row = RowForPosition(position);
+        if (row < 0 || row >= page) {
+            const bool below = position > topPosition_;
+            topPosition_ = position;
+            RefreshAdjustments(below ? 1 - page : 0);
+        }
+        return;
+    }
     std::wstring error;
     LargeDocumentLineColumn coordinate;
+    std::uint64_t start = 0, end = 0, next = 0;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr || !document_->PositionToLineColumn(caretPosition_, coordinate, error)) return;
+        if (!document_ || !document_->PositionToLineColumn(position, coordinate, error) ||
+            !document_->LineRange(coordinate.line, start, end, next, error)) return;
     }
-    preferredColumn_ = coordinate.column;
-    const double visible = std::max(1, gtk_widget_get_height(drawingArea_) / std::max(1, lineHeight_));
-    double top = gtk_adjustment_get_value(verticalAdjustment_);
-    if (coordinate.line < static_cast<std::uint64_t>(top)) top = static_cast<double>(coordinate.line);
-    else if (coordinate.line >= static_cast<std::uint64_t>(top + visible)) top = static_cast<double>(coordinate.line) - visible + 1.0;
-    gtk_adjustment_set_value(verticalAdjustment_, top);
+    if (coordinate.line < topLine_) topLine_ = coordinate.line;
+    else if (coordinate.line >= topLine_ + page) topLine_ = coordinate.line - page + 1;
+    RefreshAdjustments();
+    const int row = RowForPosition(position);
+    if (row >= 0) {
+        const int x = PositionX(rows_[row], position);
+        if (x >= 4 && x < ViewWidth() - 1) return;
+    }
+    const double extent = gtk_adjustment_get_upper(horizontalAdjustment_) - ViewWidth();
+    const double fraction = end > start ? static_cast<double>(coordinate.column) / (end - start) : 0;
+    gtk_adjustment_set_value(horizontalAdjustment_, extent * fraction);
 }
 
 bool GtkLargeFileView::SetSelection(std::uint64_t start, std::uint64_t end, std::wstring& errorMessage)
 {
+    if (std::max(start, end) > characterCount_.load() && !WaitForIndex(errorMessage)) return false;
     std::unique_lock<std::mutex> lock(documentMutex_);
     if (document_ == nullptr || start > document_->CharacterCount() || end > document_->CharacterCount() ||
         !document_->IsCharacterBoundary(start, errorMessage) || !document_->IsCharacterBoundary(end, errorMessage)) return false;
+    trailingCaret_ = false;
     selectionStart_ = selectionAnchor_ = start;
     selectionEnd_ = caretPosition_ = end;
     lock.unlock();
@@ -830,6 +1001,9 @@ bool GtkLargeFileView::GetSelectedText(std::wstring& text, std::wstring& errorMe
 
 bool GtkLargeFileView::ReplaceSelection(const std::wstring& text, std::wstring& errorMessage)
 {
+    // Never create an undo snapshot of a partial file, or accept an edit
+    // that cannot be saved because validation failed later in the source.
+    if (!WaitForIndex(errorMessage)) return false;
     const std::wstring normalized = NormalizeInsertedText(text);
     const std::uint64_t start = std::min(selectionStart_, selectionEnd_);
     const std::uint64_t end = std::max(selectionStart_, selectionEnd_);
@@ -839,7 +1013,10 @@ bool GtkLargeFileView::ReplaceSelection(const std::wstring& text, std::wstring& 
         if (document_ == nullptr || !document_->Replace(start, end, normalized, selectionStart_, selectionEnd_, afterStart, afterEnd, errorMessage)) return false;
         characterCount_.store(document_->CharacterCount());
         lineCount_.store(document_->LineCount());
+        maximumLineColumns_.store(document_->MaximumLineColumns());
     }
+    trailingCaret_ = false;
+    RefreshAdjustments();
     selectionStart_ = selectionEnd_ = selectionAnchor_ = caretPosition_ = afterEnd;
     EnsureCaretVisible(); NotifyChanged();
     return true;
@@ -847,7 +1024,28 @@ bool GtkLargeFileView::ReplaceSelection(const std::wstring& text, std::wstring& 
 
 bool GtkLargeFileView::DeleteSelection(std::wstring& errorMessage)
 {
+    if (selectionStart_ == selectionEnd_) return true;
     return ReplaceSelection(L"", errorMessage);
+}
+
+bool GtkLargeFileView::Delete(bool backspace, std::wstring& errorMessage)
+{
+    if (!WaitForIndex(errorMessage)) return false;
+    if (selectionStart_ != selectionEnd_) return DeleteSelection(errorMessage);
+    const auto start = caretPosition_ > 2 ? caretPosition_ - 2 : 0;
+    std::wstring context;
+    {
+        std::lock_guard<std::mutex> lock(documentMutex_);
+        if (!document_ || !document_->ReadRange(start, 4, context, errorMessage)) return false;
+    }
+    TextUnitRange range;
+    if (!CollapsedDeleteRange(context, caretPosition_ - start, backspace, range)) return false;
+    if (range.start == range.end) return true;
+    selectionStart_ = start + range.start;
+    selectionEnd_ = start + range.end;
+    if (DeleteSelection(errorMessage)) return true;
+    selectionStart_ = selectionEnd_ = caretPosition_;
+    return false;
 }
 
 bool GtkLargeFileView::Undo(std::wstring& errorMessage)
@@ -856,14 +1054,20 @@ bool GtkLargeFileView::Undo(std::wstring& errorMessage)
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
         if (document_ == nullptr || !document_->Undo(start, end, errorMessage)) return false;
-        characterCount_.store(document_->CharacterCount()); lineCount_.store(document_->LineCount());
+        characterCount_.store(document_->CharacterCount());
+        lineCount_.store(document_->LineCount());
+        maximumLineColumns_.store(document_->MaximumLineColumns());
     }
+    trailingCaret_ = false;
+    RefreshAdjustments();
     selectionStart_ = selectionAnchor_ = start; selectionEnd_ = caretPosition_ = end;
     EnsureCaretVisible(); NotifyChanged(); return true;
 }
 
 void GtkLargeFileView::SelectAll()
 {
+    std::wstring error;
+    if (!WaitForIndex(error)) return;
     std::unique_lock<std::mutex> lock(documentMutex_);
     if (document_ == nullptr) return;
     selectionStart_ = selectionAnchor_ = 0; selectionEnd_ = caretPosition_ = document_->CharacterCount();
@@ -873,6 +1077,7 @@ void GtkLargeFileView::SelectAll()
 bool GtkLargeFileView::GoToLine(std::uint64_t oneBasedLine, std::wstring& errorMessage)
 {
     if (oneBasedLine == 0) { errorMessage = L"Line numbers start at 1."; return false; }
+    if (!WaitForIndex(errorMessage)) return false;
     std::uint64_t position = 0;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
@@ -883,13 +1088,27 @@ bool GtkLargeFileView::GoToLine(std::uint64_t oneBasedLine, std::wstring& errorM
 
 bool GtkLargeFileView::Find(const std::wstring& text, bool matchCase, bool wholeWord, bool forward, std::wstring& errorMessage)
 {
+    if (!WaitForIndex(errorMessage)) return false;
     LargeDocumentMatch match;
     const std::wstring needle = NormalizeInsertedText(text);
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
-        if (document_ == nullptr || !document_->Find(needle, forward ? selectionEnd_ : selectionStart_, matchCase, wholeWord, forward, match, errorMessage)) return false;
+        const auto start = forward ? std::max(selectionStart_, selectionEnd_) : std::min(selectionStart_, selectionEnd_);
+        if (!document_ || !document_->Find(needle, start, matchCase, wholeWord, forward, match, errorMessage)) return false;
     }
     return SetSelection(match.start, match.start + match.length, errorMessage);
+}
+
+bool GtkLargeFileView::SelectionMatches(
+    const std::wstring& text, bool matchCase, bool wholeWord, std::wstring& errorMessage)
+{
+    if (!WaitForIndex(errorMessage)) return false;
+    const auto needle = NormalizeInsertedText(text);
+    const auto start = std::min(selectionStart_, selectionEnd_);
+    const auto end = std::max(selectionStart_, selectionEnd_);
+    std::lock_guard<std::mutex> lock(documentMutex_);
+    return document_ && end - start == needle.size() &&
+        document_->MatchesAt(start, needle, matchCase, wholeWord, errorMessage);
 }
 
 bool GtkLargeFileView::ReadRange(std::uint64_t start, std::uint64_t length, std::wstring& text, std::wstring& errorMessage) const
@@ -904,6 +1123,7 @@ std::uint64_t GtkLargeFileView::ReplaceAll(
     const std::wstring& text, const std::wstring& replacement,
     bool matchCase, bool wholeWord, std::wstring& errorMessage)
 {
+    if (!WaitForIndex(errorMessage)) return 0;
     bool cancelled = false;
     std::uint64_t count = 0;
     {
@@ -913,8 +1133,10 @@ std::uint64_t GtkLargeFileView::ReplaceAll(
             cancelled, [] { return false; }, errorMessage);
         characterCount_.store(document_->CharacterCount());
         lineCount_.store(document_->LineCount());
+        maximumLineColumns_.store(document_->MaximumLineColumns());
     }
     if (count != 0) {
+        topLine_ = topPosition_ = 0;
         selectionStart_ = selectionEnd_ = selectionAnchor_ = caretPosition_ = 0;
         NotifyChanged();
     }
@@ -923,17 +1145,7 @@ std::uint64_t GtkLargeFileView::ReplaceAll(
 
 bool GtkLargeFileView::SaveTo(const std::wstring& path, std::wstring& errorMessage)
 {
-    if (!indexingComplete_.load()) {
-        if (indexThread_.joinable()) indexThread_.join();
-        if (!encodingValid_.load()) {
-            errorMessage = L"The large file contains invalid or unsupported encoded text.";
-            return false;
-        }
-        if (!indexingComplete_.load()) {
-            errorMessage = L"Large-file preparation did not complete, so the file was not saved.";
-            return false;
-        }
-    }
+    if (!WaitForIndex(errorMessage)) return false;
     std::unique_ptr<LargeDocument> snapshot;
     std::uint64_t generation = 0;
     {
@@ -942,101 +1154,36 @@ bool GtkLargeFileView::SaveTo(const std::wstring& path, std::wstring& errorMessa
         snapshot = document_->Clone();
         generation = document_->Generation();
     }
-    const std::string destination = Utf8FromWide(path);
-    if (destination.empty()) { errorMessage = L"The save path is empty."; return false; }
-    if (g_file_test(destination.c_str(), G_FILE_TEST_IS_DIR)) {
-        errorMessage = L"Please choose a file name inside the destination folder.";
-        return false;
-    }
-    std::string temporary = destination + ".classic-notepad-save-XXXXXX";
-    std::vector<char> name(temporary.begin(), temporary.end());
-    name.push_back('\0');
-    const int output = mkstemp(name.data());
-    if (output < 0) { errorMessage = L"A sibling temporary save file could not be created."; return false; }
-    bool okay = true;
-    auto writeAll = [&](const std::uint8_t* data, std::size_t size) {
-        std::size_t written = 0;
-        while (written < size) {
-            const ssize_t amount = write(output, data + written, size - written);
-            if (amount <= 0) return false;
-            written += static_cast<std::size_t>(amount);
-        }
-        return true;
+    LinuxAtomicSave output(errorMessage);
+    if (!output.Open(path)) return false;
+    const auto endingStyle = lineEndings_.dominantStyle;
+    const std::wstring ending = endingStyle == LineEndingStyle::Lf ? L"\n" :
+        endingStyle == LineEndingStyle::Cr ? L"\r" : L"\r\n";
+    const TextEncoding encoding = Encoding();
+    std::vector<std::uint8_t> bytes;
+    const auto write = [&](const std::wstring& text, bool bom = false) {
+        return EncodeTextChunk(text, encoding, bom, bytes, errorMessage) &&
+            output.Write(bytes.data(), bytes.size());
     };
-    if (encoding_ == LargeFileEncoding::Utf16Le) {
-        const std::uint8_t bom[] = {0xFFU, 0xFEU};
-        okay = writeAll(bom, sizeof(bom));
-    } else if (dataOffset_ == 3U) {
-        const std::uint8_t bom[] = {0xEFU, 0xBBU, 0xBFU};
-        okay = writeAll(bom, sizeof(bom));
-    }
+    if (!write({}, true)) return false;
     bool pendingCr = false;
     std::wstring normalized;
-    const TextEncoding targetEncoding = encoding_ == LargeFileEncoding::Utf16Le
-        ? TextEncoding::Utf16LeBom : TextEncoding::Utf8NoBom;
-    if (okay) {
-        okay = snapshot->StreamText([&](const std::wstring& chunk) {
-            normalized.clear();
-            normalized.reserve(chunk.size() + 32U);
-            for (wchar_t character : chunk) {
-                if (pendingCr) {
-                    normalized += L"\r\n";
-                    pendingCr = false;
-                    if (character == L'\n') continue;
-                }
-                if (character == L'\r') pendingCr = true;
-                else if (character == L'\n') normalized += L"\r\n";
-                else normalized.push_back(character);
+    const bool complete = snapshot->StreamText([&](const std::wstring& chunk) {
+        normalized.clear();
+        normalized.reserve(chunk.size() + 32U);
+        for (wchar_t character : chunk) {
+            if (pendingCr) {
+                normalized += ending;
+                pendingCr = false;
+                if (character == L'\n') continue;
             }
-            std::vector<std::uint8_t> encoded;
-            std::wstring encodeError;
-            if (!EncodeTextChunk(PlatformWideFromUtf16Units(normalized), targetEncoding, false, encoded, encodeError) ||
-                !writeAll(encoded.data(), encoded.size())) return false;
-            return true;
-        }, [] { return false; }, errorMessage);
-    }
-    if (okay && pendingCr) {
-        const std::wstring ending = L"\r\n";
-        std::vector<std::uint8_t> encoded;
-        okay = EncodeTextChunk(ending, targetEncoding, false, encoded, errorMessage) && writeAll(encoded.data(), encoded.size());
-    }
-    int failureError = 0;
-    if (okay && fsync(output) != 0) {
-        failureError = errno;
-        okay = false;
-    }
-    if (close(output) != 0) {
-        if (failureError == 0) failureError = errno;
-        okay = false;
-    }
-    if (okay) {
-        bool renamed = false;
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            if (rename(name.data(), destination.c_str()) == 0) {
-                renamed = true;
-                break;
-            }
-            failureError = errno;
-            if (failureError != EACCES && failureError != EBUSY && failureError != EPERM && failureError != ETXTBSY) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (character == L'\r') pendingCr = true;
+            else if (character == L'\n') normalized += ending;
+            else normalized.push_back(character);
         }
-        okay = renamed;
-    }
-    if (!okay) {
-        for (int attempt = 0; attempt < 20 && unlink(name.data()) != 0; ++attempt) {
-            if (errno == ENOENT) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        if (errorMessage.empty()) {
-            errorMessage = L"The complete temporary save could not replace the destination";
-            if (failureError != 0) {
-                errorMessage += L": ";
-                errorMessage += WideFromUtf8(std::strerror(failureError));
-            }
-            errorMessage += L".";
-        }
-        return false;
-    }
+        return write(PlatformWideFromUtf16Units(normalized));
+    }, {}, errorMessage);
+    if (!complete || (pendingCr && !write(ending)) || !output.Commit()) return false;
     {
         std::lock_guard<std::mutex> lock(documentMutex_);
         if (document_ != nullptr && document_->Generation() == generation) document_->MarkSaved();

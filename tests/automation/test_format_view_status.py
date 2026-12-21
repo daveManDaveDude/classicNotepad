@@ -32,80 +32,45 @@ def visible_automation_window():
             os.environ["CLASSIC_NOTEPAD_AUTOMATION_STEP_DELAY"] = previous_delay
 
 
-def send_visible_app_keys(app, *virtual_keys):
-    if automation_platform() != "windows":
-        raise AssertionError("Win32 menu key input is Windows-only")
-
-    user32 = ctypes.windll.user32
+def send_format_menu_keys(app, *keys):
+    """Exercise the Format popup without injecting keys into the foreground app."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = (enum_proc, wintypes.LPARAM)
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.IsWindowVisible.argtypes = (wintypes.HWND,)
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
-    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
-    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
-    user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.SetActiveWindow.argtypes = (wintypes.HWND,)
-    user32.SetActiveWindow.restype = wintypes.HWND
-    user32.SetFocus.argtypes = (wintypes.HWND,)
-    user32.SetFocus.restype = wintypes.HWND
-    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
-    user32.BringWindowToTop.restype = wintypes.BOOL
-    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
-    user32.AttachThreadInput.restype = wintypes.BOOL
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.keybd_event.argtypes = (wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t)
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-    target_pid = app._process.pid
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
     candidates = []
-    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = (enum_proc_type, wintypes.LPARAM)
-    user32.EnumWindows.restype = wintypes.BOOL
 
-    @enum_proc_type
+    @enum_proc
     def collect_window(hwnd, _):
-        process_id = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
-        if process_id.value == target_pid and user32.IsWindowVisible(hwnd):
-            candidates.append(hwnd)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == app._process.pid and user32.IsWindowVisible(hwnd):
+            name = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, name, len(name))
+            if name.value == "ClassicNotepadMainWindow":
+                candidates.append(hwnd)
         return True
 
     user32.EnumWindows(collect_window, 0)
-    if not candidates:
-        raise AssertionError(f"No visible window found for automation process {target_pid}")
+    if len(candidates) != 1:
+        raise AssertionError(f"Expected one editor window for process {app._process.pid}")
     hwnd = candidates[0]
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    user32.AllowSetForegroundWindow(target_pid)
-    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
-    foreground = user32.GetForegroundWindow()
-    foreground_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
-    current_thread = kernel32.GetCurrentThreadId()
-    attached = []
-    for thread_id in (foreground_thread, target_thread):
-        if thread_id and thread_id != current_thread and user32.AttachThreadInput(current_thread, thread_id, True):
-            attached.append(thread_id)
-    user32.BringWindowToTop(hwnd)
-    user32.SetForegroundWindow(hwnd)
-    user32.SetActiveWindow(hwnd)
-    user32.SetFocus(hwnd)
-    for thread_id in reversed(attached):
-        user32.AttachThreadInput(current_thread, thread_id, False)
-    time.sleep(0.1)
-    if user32.GetForegroundWindow() != hwnd:
-        raise AssertionError("The visible automation window could not be brought to the foreground")
 
-    def key(vk, down):
-        user32.keybd_event(vk, 0, 0 if down else 2, 0)
+    def post(message, key, flags=1):
+        if not user32.PostMessageW(hwnd, message, key, flags):
+            raise ctypes.WinError(ctypes.get_last_error())
 
-    for combination in virtual_keys:
-        keys = combination if isinstance(combination, tuple) else (combination,)
-        for vk in keys:
-            key(vk, True)
-        for vk in reversed(keys):
-            key(vk, False)
+    # Open the real popup via Alt+O. Its modal message loop handles the
+    # mnemonic, arrow keys, Enter and Escape, as it does for physical keys.
+    post(0x0104, 0x12)  # WM_SYSKEYDOWN, VK_MENU
+    post(0x0106, ord("o"), 0x20000001)  # WM_SYSCHAR with Alt held
+    time.sleep(0.08)
+    for key in keys:
+        post(0x0100, key)  # WM_KEYDOWN
+        post(0x0101, key, 0xC0000001)  # WM_KEYUP
         time.sleep(0.08)
 
 
@@ -122,7 +87,7 @@ def file_sha256(path):
 
 class FormatViewStatusTests(unittest.TestCase):
     @unittest.skipUnless(automation_platform() == "windows", "Win32 native wrap scroll behavior")
-    def test_native_word_wrap_recreation_resets_scroll_position(self):
+    def test_native_word_wrap_preserves_top_character(self):
         rows = [f"{row:03d} " + "x" * 200 for row in range(100)]
         source = "\r\n".join(rows)
         row_50_start = sum(len(row) + 2 for row in rows[:50])
@@ -133,6 +98,9 @@ class FormatViewStatusTests(unittest.TestCase):
                 app.command("setWordWrap", enabled=False)
                 app.command("setText", text=source)
                 app.command("resizeEditorViewport", width=400, height=160)
+                # An undoable edit out of view must not pull the viewport to the caret.
+                app.command("setSelection", start=len(source), end=len(source))
+                app.command("insertText", text="!")
                 app.command("setSelection", start=row_50_start + 8, end=row_50_start + 8)
                 app.command("sendEditorVerticalScroll", scrollCommand=4, trackPosition=50)
 
@@ -151,8 +119,6 @@ class FormatViewStatusTests(unittest.TestCase):
                 self.assertEqual(before_windows[0]["start"], row_50_start, before_windows[:2])
                 self.assertTrue(before_windows[0]["text"].startswith("050 "), before_windows[:2])
 
-                # Native EDIT recreation retains document and selection state,
-                # but Windows resets its vertical scroll position during wrap.
                 app.command("invokeWordWrapMenuCommand")
                 after = snapshot()
                 after_windows = app.command("getEditorVisibleSpellWindows")["windows"]
@@ -160,8 +126,13 @@ class FormatViewStatusTests(unittest.TestCase):
                 self.assertTrue(menu["checked"], menu)
                 self.assertEqual(after, before)
                 self.assertTrue(after_windows)
-                self.assertLess(after_windows[0]["start"], row_50_start, after_windows[:2])
-                self.assertNotIn("050 ", after_windows[0]["text"], after_windows[:2])
+                self.assertEqual(after_windows[0]["start"], row_50_start, after_windows[:2])
+                self.assertTrue(after_windows[0]["text"].startswith("050 "), after_windows[:2])
+                app.command("invokeWordWrapMenuCommand")
+                self.assertEqual(app.command("getEditorVisibleSpellWindows")["windows"][0]["start"], row_50_start)
+                self.assertEqual(snapshot(), before)
+                app.command("undo")
+                self.assertEqual(app.command("getText")["text"], source)
 
     @unittest.skipUnless(automation_platform() == "windows", "Win32 Format menu interaction")
     def test_word_wrap_real_menu_keyboard_state_and_native_undo_contract(self):
@@ -171,6 +142,8 @@ class FormatViewStatusTests(unittest.TestCase):
 
             with visible_automation_window():
                 with ClassicNotepadDriver(automation_binary(), automation_platform(), timeout=20.0) as app:
+                    self.assertTrue(app.command("getWordWrapMenuState")["checked"])
+                    app.command("setWordWrap", enabled=False)
                     app.command("openFile", path=str(path))
                     app.command("setSelection", start=5, end=5)
                     app.command("insertText", text="!")
@@ -200,7 +173,7 @@ class FormatViewStatusTests(unittest.TestCase):
                     for theme in ("light", "dark"):
                         app.command("setAppearanceTheme", theme=theme)
                         native_windows_before = app.command("getEditorVisibleSpellWindows")["windows"]
-                        send_visible_app_keys(app, (0x12, 0x4F), 0x57)  # Alt+O, W
+                        send_format_menu_keys(app, 0x57)  # Alt+O, W
                         state = app.command("getWordWrapMenuState")
                         self.assertTrue(state["enabled"], state)
                         self.assertTrue(state["checked"], state)
@@ -222,7 +195,7 @@ class FormatViewStatusTests(unittest.TestCase):
 
                         # A second menu invocation through arrows and Enter
                         # selects the same command exactly once.
-                        send_visible_app_keys(app, (0x12, 0x4F), 0x28, 0x0D)  # Alt+O, Down, Enter
+                        send_format_menu_keys(app, 0x28, 0x0D)  # Alt+O, Down, Enter
                         state = app.command("getWordWrapMenuState")
                         self.assertTrue(state["enabled"], state)
                         self.assertFalse(state["checked"], state)
@@ -230,19 +203,113 @@ class FormatViewStatusTests(unittest.TestCase):
                         self.assertEqual(snapshot(), original)
 
                         # Escape closes Format without dispatching its item.
-                        send_visible_app_keys(app, (0x12, 0x4F), 0x1B)
+                        send_format_menu_keys(app, 0x1B)
                         state = app.command("getWordWrapMenuState")
                         self.assertFalse(state["checked"], state)
                         self.assertTrue(state["activeEditorFocused"], state)
                         self.assertEqual(snapshot(), original)
 
-                    # Native wrap recreates EDIT and clears its native Undo
-                    # buffer. Undo after the menu action must leave the edit
-                    # intact instead of claiming it can be restored.
+                    # Repeated real menu changes must leave the native edit reversible.
                     app.command("invokeWordWrapMenuCommand")
-                    after_wrap = snapshot()
+                    self.assertEqual(snapshot(), original)
                     app.command("undo")
-                    self.assertEqual(snapshot(), after_wrap)
+                    self.assertEqual(app.command("getText")["text"], "alpha\r\n😀 beta\r\n")
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 5, "end": 5})
+                    app.command("invokeWordWrapMenuCommand")
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], original["text"])
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 5, "end": 6})
+                    self.assertEqual(path.read_bytes(), "alpha\r\n😀 beta\r\n".encode())
+
+                    # Save retains native Undo. Changing wrap must keep the saved
+                    # note clean until Undo actually changes its contents.
+                    app.command("save")
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("invokeWordWrapMenuCommand")
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], "alpha\r\n😀 beta\r\n")
+                    self.assertTrue(app.command("isModified")["modified"])
+                    self.assertEqual(path.read_bytes(), original["text"].encode())
+
+    @unittest.skipUnless(automation_platform() == "windows", "Win32 native Undo")
+    def test_native_word_wrap_preserves_undo_and_redo(self):
+        prefix = "0123456789\r\n" * 6000
+        cases = (
+            ("typeText", "", 0, 0, "first note", "first note"),
+            ("typeText", "abcdef", 2, 5, "XYZ", "abXYZf"),
+            ("insertText", "xxxxxx", 2, 2, "xx", "xxxxxxxx"),
+            ("deleteSelection", "abc\r\n😀def", 3, 7, None, "abcdef"),
+            ("deleteSelection", "all", 0, 3, None, ""),
+            ("pasteThroughProductionHandler", "a😀b", 1, 3, "x\ny", "ax\r\nyb"),
+            ("insertText", "abcabc", 3, 6, "abc", "abcabc"),
+            ("insertText", prefix + "abc", len(prefix) + 1, len(prefix) + 2, "🙂", prefix + "a🙂c"),
+        )
+
+        with ClassicNotepadDriver(automation_binary(), "windows", timeout=30.0) as app:
+            def state():
+                return (app.command("getText")["text"], app.command("getSelection")["selection"],
+                        app.command("isModified")["modified"])
+
+            def toggle():
+                enabled = app.command("getWordWrap")["enabled"]
+                app.command("invokeWordWrapMenuCommand")
+                self.assertEqual(app.command("getWordWrap")["enabled"], not enabled)
+
+            for wrapped in (False, True):
+                for command, source, start, end, value, edited in cases:
+                    with self.subTest(wrapped=wrapped, command=command, start=start, end=end):
+                        app.command("setWordWrap", enabled=wrapped)
+                        app.command("setText", text=source)
+                        app.command("setSelection", start=start, end=end)
+                        app.command(command, **({} if value is None else {"text": value}))
+                        self.assertEqual(app.command("getText")["text"], edited)
+                        # Selection at wrap time is independent of the edit that Undo restores.
+                        app.command("setSelection", start=0, end=min(len(edited), 1))
+                        before = state()
+                        toggle()
+                        self.assertEqual(state(), before)
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], source)
+                        self.assertEqual(app.command("getSelection")["selection"], {"start": start, "end": end})
+                        toggle()
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], edited)
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], source)
+
+            # Windows groups consecutive typing even when a view change
+            # comes in the middle of replacing selected text.
+            app.command("setText", text="one two")
+            app.command("setSelection", start=4, end=7)
+            app.command("typeText", text="thr")
+            toggle()
+            app.command("typeText", text="ee")
+            self.assertEqual(app.command("getText")["text"], "one three")
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "one two")
+            self.assertEqual(app.command("getSelection")["selection"], {"start": 4, "end": 7})
+
+            # Changing a view alone never introduces an undoable document edit.
+            app.command("setText", text="untouched")
+            toggle()
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "untouched")
+
+            # A later edit owns the single native Undo slot. Opening a new
+            # document must never bring back text from the previous note.
+            app.command("setSelection", start=0, end=0)
+            app.command("insertText", text="first ")
+            toggle()
+            app.command("setSelection", start=15, end=15)
+            app.command("insertText", text="!")
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "first untouched")
+            app.command("newDocument")
+            toggle()
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "")
+            self.assertFalse(app.command("isModified")["modified"])
 
     @unittest.skipUnless(automation_platform() == "windows", "Win32 mapped Format menu interaction")
     def test_word_wrap_real_menu_is_enabled_and_focuses_mapped_view(self):
@@ -269,7 +336,9 @@ class FormatViewStatusTests(unittest.TestCase):
                         large = app.command("getLargeFileState")["largeFile"]
                     self.assertTrue(large["active"], large)
                     self.assertTrue(large["indexingComplete"], large)
-                    self.assertFalse(large["wordWrap"], large)
+                    self.assertTrue(large["wordWrap"], large)
+                    self.assertTrue(app.command("getWordWrapMenuState")["checked"])
+                    app.command("invokeWordWrapMenuCommand")
                     original_metadata = app.command("getDocumentMetadata")["metadata"]
 
                     menu = app.command("getWordWrapMenuState")
@@ -292,7 +361,7 @@ class FormatViewStatusTests(unittest.TestCase):
                     windows_before_wrap = app.command("getLargeFileVisibleWindows")["windows"]
 
                     app.command("setAppearanceTheme", theme="dark")
-                    send_visible_app_keys(app, (0x12, 0x4F), 0x57)  # Alt+O, W
+                    send_format_menu_keys(app, 0x57)  # Alt+O, W
                     state = app.command("getLargeFileState")["largeFile"]
                     menu = app.command("getWordWrapMenuState")
                     self.assertTrue(state["wordWrap"], state)
@@ -315,7 +384,7 @@ class FormatViewStatusTests(unittest.TestCase):
                         == revision for window in wrapped_windows
                     ))
 
-                    send_visible_app_keys(app, (0x12, 0x4F), 0x28, 0x0D)  # Alt+O, Down, Enter
+                    send_format_menu_keys(app, 0x28, 0x0D)  # Alt+O, Down, Enter
                     state = app.command("getLargeFileState")["largeFile"]
                     menu = app.command("getWordWrapMenuState")
                     self.assertFalse(state["wordWrap"], state)
@@ -361,6 +430,8 @@ class FormatViewStatusTests(unittest.TestCase):
 
     def test_word_wrap_and_status_bar_toggles_preserve_text(self):
         with ClassicNotepadDriver(automation_binary(), automation_platform()) as app:
+            if automation_platform() in ("windows", "linux"):
+                self.assertTrue(app.command("getWordWrap")["enabled"])
             app.command("setText", text="a long line that should remain unchanged")
 
             app.command("setWordWrap", enabled=True)
