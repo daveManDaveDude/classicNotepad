@@ -182,7 +182,6 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                 path = Path(temp_root) / "replacement.txt"
                 path.write_text("replacement text", encoding="utf-8")
                 with ClassicNotepadDriver(automation_binary(), "windows") as app:
-                    app.command("setWordWrap", enabled=False)
                     app.command("setText", text="a\r\nb\r\nc")
                     app.command("setSelection", start=7, end=7)
                     app.command("typeText", text="!")
@@ -197,7 +196,7 @@ class WindowsEditorSemanticsTests(unittest.TestCase):
                     for operation in ("wrap", "open"):
                         with self.subTest(operation=operation):
                             if operation == "wrap":
-                                app.command("setWordWrap", enabled=True)
+                                app.command("setWordWrap", enabled=not before["getWordWrap"]["enabled"])
                             else:
                                 self.assertFalse(app.try_command("openFile", path=str(path)).get("ok", False))
                             # Responses carry request IDs, so compare their payloads.

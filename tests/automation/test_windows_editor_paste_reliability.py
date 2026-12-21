@@ -330,6 +330,14 @@ class WindowsEditorPasteReliabilityTests(unittest.TestCase):
             app.command("undo")
             self.assertEqual(app.command("getText")["text"], before_paste)
 
+            # Redo a large paste after rewrapping, then undo it in the original view.
+            app.command("setWordWrap", enabled=False)
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], expected)
+            app.command("setWordWrap", enabled=True)
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], before_paste)
+
         with ClassicNotepadDriver(automation_binary(), "windows") as app:
             app.command("setText", text="a")
             app.command("setSelection", start=1, end=1)

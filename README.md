@@ -21,7 +21,7 @@ Current version [`1.3.1`](VERSION). The project uses C++17, CMake and native des
 - Use `Ctrl+F` to find text, `F3` for the next match, `Ctrl+H` to replace and `Ctrl+G` to jump to a line. The status bar shows the logical line and column, character count, line endings and encoding.
 - The Format menu changes the font and wrapping. The View menu toggles the status bar. Right-click for editing commands and spelling suggestions when available.
 - Windows uses the standard Find and Replace dialogs and the system font picker. `F5` inserts the time and date. Page Setup and Print are available for ordinary documents.
-- On Windows, changing wrap on an ordinary note recreates the native edit control. The text, selection, reading position and modified state are preserved, but Windows clears that control's Undo history. The large-file editor keeps Undo across a wrap change.
+- On Windows, switching Word Wrap keeps your selection, reading position and pending Undo. In an ordinary note, press `Ctrl+Z` to undo the last edit and press it again to redo that edit.
 
 ## Large files and very long lines
 
@@ -224,7 +224,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configur
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Configuration Debug -Suite Full
 ```
 
-The [suite manifest](tests/automation/test_suite_manifest.json) groups 124 tests into 40 Ordinary, 48 Stress and 36 Failure cases. Full includes all three groups. Platform-specific tests are skipped on other operating systems. Running `run_automation_tests.py` directly selects Full by default. Use `--list` to validate the manifest and see the selected tests without launching the app.
+The [suite manifest](tests/automation/test_suite_manifest.json) groups 125 tests into 41 Ordinary, 48 Stress and 36 Failure cases. Full includes all three groups. Platform-specific tests are skipped on other operating systems. Running `run_automation_tests.py` directly selects Full by default. Use `--list` to validate the manifest and see the selected tests without launching the app.
 
 Run the Windows Release verification gate with Visual Studio 2026, 2022, or 2019 C++ x64 tools, CMake/CTest, and Python 3 available:
 

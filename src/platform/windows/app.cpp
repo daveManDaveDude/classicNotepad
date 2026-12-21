@@ -162,6 +162,78 @@ private:
     wchar_t* value_ = nullptr;
 };
 
+// A standard multiline EDIT keeps one reversible operation. EM_UNDO selects
+// the restored span, and a second EM_UNDO reverses it. Use those exact offsets
+// instead of guessing which occurrence changed by diffing the document.
+enum class WrapUndoResult { Ready, KeepOriginal, UseVerifiedCopy };
+
+bool NativeEditorMatches(HWND editor, std::wstring_view expected)
+{
+    if (GetWindowTextLengthW(editor) != static_cast<int>(expected.size())) return false;
+    if (expected.empty()) return true;
+    ScopedLocalBufferLock buffer(reinterpret_cast<HLOCAL>(SendMessageW(editor, EM_GETHANDLE, 0, 0)));
+    return buffer.Get() && std::wstring_view(buffer.Get(), expected.size()) == expected;
+}
+
+struct NativeUndoEdit {
+    DWORD start = 0;
+    DWORD end = 0;
+    std::wstring restored;
+};
+
+bool ReadUndoneEdit(HWND editor, std::wstring_view current, NativeUndoEdit& edit)
+{
+    DWORD restoredEnd = 0;
+    SendMessageW(editor, EM_GETSEL, reinterpret_cast<WPARAM>(&edit.start), reinterpret_cast<LPARAM>(&restoredEnd));
+    const auto length = static_cast<std::size_t>(GetWindowTextLengthW(editor));
+    if (edit.start > restoredEnd || restoredEnd > length || edit.start > current.size()) return false;
+
+    // The unchanged suffix has the same length on both sides of the edit.
+    const auto suffix = length - restoredEnd;
+    if (suffix > current.size() - edit.start) return false;
+    edit.end = static_cast<DWORD>(current.size() - suffix);
+    if (length == 0) return true;
+
+    ScopedLocalBufferLock buffer(reinterpret_cast<HLOCAL>(SendMessageW(editor, EM_GETHANDLE, 0, 0)));
+    if (!buffer.Get()) return false;
+    const std::wstring_view prior(buffer.Get(), length);
+    if (prior.substr(0, edit.start) != current.substr(0, edit.start) ||
+        prior.substr(restoredEnd) != current.substr(edit.end)) return false;
+    try {
+        edit.restored.assign(prior.substr(edit.start, restoredEnd - edit.start));
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+}
+
+WrapUndoResult TransferWrapUndo(HWND original, HWND candidate, std::wstring_view current)
+{
+    // The candidate already holds a verified copy of the current document.
+    // Leave it untouched until the original has returned to that same state.
+    NativeUndoEdit edit;
+    const bool undone = SendMessageW(original, EM_UNDO, 0, 0) != 0;
+    const bool captured = undone && ReadUndoneEdit(original, current, edit);
+    if (undone) SendMessageW(original, EM_UNDO, 0, 0);
+    if (!NativeEditorMatches(original, current)) return WrapUndoResult::UseVerifiedCopy;
+    if (!captured) return WrapUndoResult::KeepOriginal;
+
+    // Apply the inverse edit to the hidden candidate and undo it. This leaves
+    // the real native Undo buffer populated for menus, Ctrl+Z and WM_UNDO.
+    const auto priorLength = current.size() - (edit.end - edit.start) + edit.restored.size();
+    SendMessageW(candidate, EM_SETSEL, edit.start, edit.end);
+    SendMessageW(candidate, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(edit.restored.c_str()));
+    if (GetWindowTextLengthW(candidate) != static_cast<int>(priorLength) ||
+        !SendMessageW(candidate, EM_UNDO, 0, 0) ||
+        !SendMessageW(candidate, EM_CANUNDO, 0, 0) ||
+        !NativeEditorMatches(candidate, current)) {
+        return WrapUndoResult::KeepOriginal;
+    }
+    return WrapUndoResult::Ready;
+}
+
 bool TryGetNativeCollapsedDeleteRange(
     HWND editor,
     DWORD caret,
@@ -7833,6 +7905,11 @@ void ClassicNotepadApp::HandleToggleWordWrap()
         return;
     }
 
+    if (!NativeEditorMatches(editor_, text)) {
+        ShowError(L"Word Wrap could not be changed because the current text could not be verified.");
+        return;
+    }
+
     const bool targetWordWrap = !wordWrap_;
     ScopedWindow candidateEditor(CreateEditor(false, targetWordWrap));
     if (candidateEditor.Get() == nullptr) {
@@ -7849,13 +7926,30 @@ void ClassicNotepadApp::HandleToggleWordWrap()
         ShowError(adoptionError);
         return;
     }
-    SendMessageW(candidateEditor.Get(), EM_EMPTYUNDOBUFFER, 0, 0);
+    // Capture the view before the native control moves its selection for Undo.
+    BeginEditorViewportAnchorPreservation();
+    WrapUndoResult undo = WrapUndoResult::Ready;
+    if (SendMessageW(editor_, EM_CANUNDO, 0, 0)) {
+        HWND original = editor_;
+        SendMessageW(original, WM_SETREDRAW, FALSE, 0);
+        {
+            // Neither control's temporary edits should affect document state,
+            // spell checking, selection tracking or the width index.
+            ScopedValueRestore<HWND> detach(editor_, nullptr);
+            undo = TransferWrapUndo(original, candidateEditor.Get(), text);
+        }
+        if (undo == WrapUndoResult::KeepOriginal) {
+            SendMessageW(original, EM_SETSEL, selectionStart, selectionEnd);
+            SendMessageW(original, EM_SETMODIFY, wasModified ? TRUE : FALSE, 0);
+            SendMessageW(original, WM_SETREDRAW, TRUE, 0);
+            EndEditorViewportAnchorPreservation();
+            InvalidateRect(original, nullptr, TRUE);
+            ShowError(L"Word Wrap could not be changed while preserving Undo.");
+            return;
+        }
+    }
     SendMessageW(candidateEditor.Get(), EM_SETMODIFY, wasModified ? TRUE : FALSE, 0);
     SendMessageW(candidateEditor.Get(), EM_SETSEL, selectionStart, selectionEnd);
-
-    // A display-line number changes meaning when wrapping changes. Keep the
-    // same character at the top after the replacement EDIT has its final size.
-    BeginEditorViewportAnchorPreservation();
 
     AdvanceSpellingSession();
     HWND oldEditor = editor_;
@@ -7877,6 +7971,9 @@ void ClassicNotepadApp::HandleToggleWordWrap()
     UpdateTitle();
     UpdateMenuState(ActiveMenu());
     UpdateMenuChrome();
+    if (undo == WrapUndoResult::UseVerifiedCopy) {
+        ShowError(L"Windows could not restore Undo. Your current text has been preserved.");
+    }
 }
 
 void ClassicNotepadApp::FocusActiveEditor()
@@ -11251,6 +11348,10 @@ LRESULT CALLBACK ClassicNotepadApp::ScrollBarWindowProc(HWND window, UINT messag
 LRESULT CALLBACK ClassicNotepadApp::EditorWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     ClassicNotepadApp* app = reinterpret_cast<ClassicNotepadApp*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (app != nullptr && window != app->editor_ && app->originalEditorProc_ != nullptr) {
+        // Staged and retired controls only need the native EDIT behaviour.
+        return CallWindowProcW(app->originalEditorProc_, window, message, wParam, lParam);
+    }
     if (app != nullptr && message == WM_CONTEXTMENU) {
         if (app->HandleEditorContextMenu(window, lParam)) {
             return 0;

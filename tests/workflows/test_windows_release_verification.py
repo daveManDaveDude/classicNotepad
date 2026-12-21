@@ -16,7 +16,7 @@ GATE_PATH = REPO_ROOT / "scripts" / "verify-windows-release.ps1"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
-EXPECTED_COUNTS = {"Ordinary": 40, "Stress": 48, "Failure": 36, "Full": 124}
+EXPECTED_COUNTS = {"Ordinary": 41, "Stress": 48, "Failure": 36, "Full": 125}
 
 
 class WindowsReleaseVerificationWorkflowTests(unittest.TestCase):

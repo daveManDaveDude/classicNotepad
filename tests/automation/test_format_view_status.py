@@ -133,6 +133,9 @@ class FormatViewStatusTests(unittest.TestCase):
                 app.command("setWordWrap", enabled=False)
                 app.command("setText", text=source)
                 app.command("resizeEditorViewport", width=400, height=160)
+                # An undoable edit out of view must not pull the viewport to the caret.
+                app.command("setSelection", start=len(source), end=len(source))
+                app.command("insertText", text="!")
                 app.command("setSelection", start=row_50_start + 8, end=row_50_start + 8)
                 app.command("sendEditorVerticalScroll", scrollCommand=4, trackPosition=50)
 
@@ -163,6 +166,8 @@ class FormatViewStatusTests(unittest.TestCase):
                 app.command("invokeWordWrapMenuCommand")
                 self.assertEqual(app.command("getEditorVisibleSpellWindows")["windows"][0]["start"], row_50_start)
                 self.assertEqual(snapshot(), before)
+                app.command("undo")
+                self.assertEqual(app.command("getText")["text"], source)
 
     @unittest.skipUnless(automation_platform() == "windows", "Win32 Format menu interaction")
     def test_word_wrap_real_menu_keyboard_state_and_native_undo_contract(self):
@@ -239,13 +244,107 @@ class FormatViewStatusTests(unittest.TestCase):
                         self.assertTrue(state["activeEditorFocused"], state)
                         self.assertEqual(snapshot(), original)
 
-                    # Native wrap recreates EDIT and clears its native Undo
-                    # buffer. Undo after the menu action must leave the edit
-                    # intact instead of claiming it can be restored.
+                    # Repeated real menu changes must leave the native edit reversible.
                     app.command("invokeWordWrapMenuCommand")
-                    after_wrap = snapshot()
+                    self.assertEqual(snapshot(), original)
                     app.command("undo")
-                    self.assertEqual(snapshot(), after_wrap)
+                    self.assertEqual(app.command("getText")["text"], "alpha\r\n😀 beta\r\n")
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 5, "end": 5})
+                    app.command("invokeWordWrapMenuCommand")
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], original["text"])
+                    self.assertEqual(app.command("getSelection")["selection"], {"start": 5, "end": 6})
+                    self.assertEqual(path.read_bytes(), "alpha\r\n😀 beta\r\n".encode())
+
+                    # Save retains native Undo. Changing wrap must keep the saved
+                    # note clean until Undo actually changes its contents.
+                    app.command("save")
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("invokeWordWrapMenuCommand")
+                    self.assertFalse(app.command("isModified")["modified"])
+                    app.command("undo")
+                    self.assertEqual(app.command("getText")["text"], "alpha\r\n😀 beta\r\n")
+                    self.assertTrue(app.command("isModified")["modified"])
+                    self.assertEqual(path.read_bytes(), original["text"].encode())
+
+    @unittest.skipUnless(automation_platform() == "windows", "Win32 native Undo")
+    def test_native_word_wrap_preserves_undo_and_redo(self):
+        prefix = "0123456789\r\n" * 6000
+        cases = (
+            ("typeText", "", 0, 0, "first note", "first note"),
+            ("typeText", "abcdef", 2, 5, "XYZ", "abXYZf"),
+            ("insertText", "xxxxxx", 2, 2, "xx", "xxxxxxxx"),
+            ("deleteSelection", "abc\r\n😀def", 3, 7, None, "abcdef"),
+            ("deleteSelection", "all", 0, 3, None, ""),
+            ("pasteThroughProductionHandler", "a😀b", 1, 3, "x\ny", "ax\r\nyb"),
+            ("insertText", "abcabc", 3, 6, "abc", "abcabc"),
+            ("insertText", prefix + "abc", len(prefix) + 1, len(prefix) + 2, "🙂", prefix + "a🙂c"),
+        )
+
+        with ClassicNotepadDriver(automation_binary(), "windows", timeout=30.0) as app:
+            def state():
+                return (app.command("getText")["text"], app.command("getSelection")["selection"],
+                        app.command("isModified")["modified"])
+
+            def toggle():
+                enabled = app.command("getWordWrap")["enabled"]
+                app.command("invokeWordWrapMenuCommand")
+                self.assertEqual(app.command("getWordWrap")["enabled"], not enabled)
+
+            for wrapped in (False, True):
+                for command, source, start, end, value, edited in cases:
+                    with self.subTest(wrapped=wrapped, command=command, start=start, end=end):
+                        app.command("setWordWrap", enabled=wrapped)
+                        app.command("setText", text=source)
+                        app.command("setSelection", start=start, end=end)
+                        app.command(command, **({} if value is None else {"text": value}))
+                        self.assertEqual(app.command("getText")["text"], edited)
+                        # Selection at wrap time is independent of the edit that Undo restores.
+                        app.command("setSelection", start=0, end=min(len(edited), 1))
+                        before = state()
+                        toggle()
+                        self.assertEqual(state(), before)
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], source)
+                        self.assertEqual(app.command("getSelection")["selection"], {"start": start, "end": end})
+                        toggle()
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], edited)
+                        app.command("undo")
+                        self.assertEqual(app.command("getText")["text"], source)
+
+            # Windows groups consecutive typing even when a view change
+            # comes in the middle of replacing selected text.
+            app.command("setText", text="one two")
+            app.command("setSelection", start=4, end=7)
+            app.command("typeText", text="thr")
+            toggle()
+            app.command("typeText", text="ee")
+            self.assertEqual(app.command("getText")["text"], "one three")
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "one two")
+            self.assertEqual(app.command("getSelection")["selection"], {"start": 4, "end": 7})
+
+            # Changing a view alone never introduces an undoable document edit.
+            app.command("setText", text="untouched")
+            toggle()
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "untouched")
+
+            # A later edit owns the single native Undo slot. Opening a new
+            # document must never bring back text from the previous note.
+            app.command("setSelection", start=0, end=0)
+            app.command("insertText", text="first ")
+            toggle()
+            app.command("setSelection", start=15, end=15)
+            app.command("insertText", text="!")
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "first untouched")
+            app.command("newDocument")
+            toggle()
+            app.command("undo")
+            self.assertEqual(app.command("getText")["text"], "")
+            self.assertFalse(app.command("isModified")["modified"])
 
     @unittest.skipUnless(automation_platform() == "windows", "Win32 mapped Format menu interaction")
     def test_word_wrap_real_menu_is_enabled_and_focuses_mapped_view(self):
